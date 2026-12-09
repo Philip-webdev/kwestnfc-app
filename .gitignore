@@ -1,0 +1,32 @@
+# dependencies
+node_modules/
+server/node_modules/
+bridge/node_modules/
+
+# next.js
+.next/
+out/
+next-env.d.ts
+
+# vercel
+.vercel/
+
+# build output
+dist/
+server/dist/
+
+# env / secrets
+.env
+.env.*
+!.env.example
+server/.env
+
+# python
+__pycache__/
+*.pyc
+
+# misc
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

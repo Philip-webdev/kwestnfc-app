@@ -1,0 +1,755 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ble } from '../lib/ble'
+import { api, apiWrite, ApiError, startAutoSync, stopAutoSync, syncNow } from '../lib/api'
+import { can, currentUser, isAdmin, isUser, isVendor, loginAs, logout as authLogout } from '../lib/auth'
+import type { CardRecord, ReaderStatus, Role, SessionUser } from '../lib/types'
+
+const ICONS: Record<string, string> = {
+  brand: 'M3 3h7L3 10z M14 3h7L3 21v-7z M13 14l8 7h-9l-4-4',
+  home: 'm3 3 9-7 9 7v11h-6v-7H9v7H3z',
+  card: 'M3 5h18v14H3z M3 9h18 M7 15h4',
+  receipt: 'M5 3h14v18l-3-2-4 2-4-2-3 2z M8 8h8 M8 12h8 M8 16h4',
+  user: 'M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M4 21v-3a8 5 0 0 1 16 0v3',
+  support: 'M4 13V10a8 8 0 0 1 16 0v7a4 4 0 0 1-4 4h-3 M3 12h4v7H3z M17 12h4v7h-4z',
+  bell: 'M5 17h14l-2-4V9a5 5 0 0 0-10 0v4z M10 21h4',
+  chevron: 'm9 5 7 7-7 7',
+  arrow: 'M4 12h16 m-6-6 6 6-6 6',
+  plus: 'M12 5v14 M5 12h14',
+  clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M12 7v5l3 2',
+  spark: 'm12 3 3 6 6 3-6 3-3 6-3-6-6-3 6-3z',
+  close: 'm6 6 12 12 M6 18 18 6',
+  eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12 M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  check: 'm5 12 4 4L19 6',
+  nfc: 'M5 8.5A6.5 6.5 0 0 1 11.5 15 M5 5a10 10 0 0 1 10 10 M5 12a3 3 0 0 1 3 3 M5 15h.01',
+  shield: 'M12 2 4 5v6c0 5.5 3.8 10.7 8 12 4.2-1.3 8-6.5 8-12z',
+  lock: 'M7 11V7a5 5 0 0 1 10 0v4 M5 11h14v10H5z',
+}
+
+function Icon({ name, className = 'icon', style }: { name: string; className?: string; style?: React.CSSProperties }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} style={style} aria-hidden="true">
+      <path d={ICONS[name] || ICONS.card} />
+    </svg>
+  )
+}
+
+type NavId = 'home' | 'cards' | 'activity' | 'account'
+type ModalId = 'issue' | 'debit' | 'credit' | 'reader' | 'freeze' | null
+
+type AnyRecord = {
+  id?: string
+  seq?: number
+  uid?: string
+  pts?: number
+  points?: number
+  dom?: string
+  type?: string
+  balance?: number
+  ts?: number
+}
+
+function fmtPts(n: number) {
+  return n.toLocaleString('en-NG')
+}
+function shortUid(uid: string) {
+  if (!uid) return '—'
+  return uid.length > 14 ? `${uid.slice(0, 8)}…${uid.slice(-4)}` : uid
+}
+function timeAgo(ts: number) {
+  if (!ts) return '—'
+  const d = new Date(ts)
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString()
+}
+
+export default function HomePage() {
+  const [user, setUser] = useState<SessionUser | null>(null)
+  const [ready, setReady] = useState(false)
+  const [activeNav, setActiveNav] = useState<NavId>('home')
+  const [modal, setModal] = useState<ModalId>(null)
+  const [bannerDismissed, setBannerDismissed] = useState(false)
+  const [bleStatus, setBleStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected')
+  const [reader, setReader] = useState<ReaderStatus | null>(null)
+  const [cards, setCards] = useState<CardRecord[]>([])
+  const [records, setRecords] = useState<AnyRecord[]>([])
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [toast, setToast] = useState('')
+  const [balanceHidden, setBalanceHidden] = useState(false)
+  const [linkedCardUid, setLinkedCardUid] = useState('')
+  const [isOnline, setIsOnline] = useState(true)
+
+  const [issuePts, setIssuePts] = useState('5000')
+  const [issueType, setIssueType] = useState<'student' | 'admin'>('student')
+  const [creditUid, setCreditUid] = useState('')
+  const [creditPts, setCreditPts] = useState('200')
+  const [debitUid, setDebitUid] = useState('')
+  const [debitItem, setDebitItem] = useState('trip')
+  const [debitPrice, setDebitPrice] = useState('200')
+  const [freezeUid, setFreezeUid] = useState('')
+  const [linkInput, setLinkInput] = useState('')
+
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const showToast = useCallback((msg: string) => {
+    if (toastTimer.current) clearTimeout(toastTimer.current)
+    setToast(msg)
+    toastTimer.current = setTimeout(() => setToast(''), 2600)
+  }, [])
+  useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current) }, [])
+
+  const refresh = useCallback(async () => {
+    try {
+      const [cardsRes, recordsRes, statusRes] = await Promise.all([
+        api.cards.getAll().catch(() => ({ cards: [] as CardRecord[] })),
+        api.reader.records().catch(() => ({ records: [] as AnyRecord[] })),
+        api.reader.status().catch(() => null),
+      ])
+      const nextCards = Array.isArray((cardsRes as any)?.cards) ? (cardsRes as any).cards : Array.isArray(cardsRes) ? (cardsRes as any) : []
+      const nextRecords = Array.isArray((recordsRes as any)?.records) ? (recordsRes as any).records : Array.isArray(recordsRes) ? (recordsRes as any) : []
+      setCards(nextCards)
+      setRecords(nextRecords)
+      if (statusRes) setReader(statusRes as ReaderStatus)
+      // If a card is linked, also fetch its latest balance directly (works for user role).
+      const linked = typeof window !== 'undefined' ? localStorage.getItem(`kwn_card_${(currentUser()?.uid ?? '')}`) || linkedCardUid : linkedCardUid
+      if (linked) {
+        try {
+          const one = await api.cards.get(linked)
+          const card = (one as any)?.card ?? one
+          if (card?.uid) {
+            setCards((prev) => {
+              const rest = prev.filter((c) => c.uid !== card.uid)
+              return [card as CardRecord, ...rest]
+            })
+          }
+        } catch { /* ignore */ }
+      }
+    } catch { /* local mode */ }
+  }, [linkedCardUid])
+
+  useEffect(() => {
+    const u = currentUser()
+    setUser(u)
+    if (u) {
+      try { setLinkedCardUid(localStorage.getItem(`kwn_card_${u.uid}`) || '') } catch {}
+    }
+    setReady(true)
+    void refresh()
+  }, [refresh])
+
+  useEffect(() => {
+    const off = ble.onStatus((s) => { setReader(s); setBleStatus('connected') })
+    return off
+  }, [])
+
+  useEffect(() => {
+    if (!user) return
+    const t = window.setInterval(() => { void refresh() }, 15000)
+    return () => window.clearInterval(t)
+  }, [user, refresh])
+
+  // online/offline detection for the badge
+  useEffect(() => {
+    setIsOnline(navigator.onLine)
+    const on = () => setIsOnline(true)
+    const off = () => setIsOnline(false)
+    window.addEventListener('online', on)
+    window.addEventListener('offline', off)
+    return () => {
+      window.removeEventListener('online', on)
+      window.removeEventListener('offline', off)
+    }
+  }, [])
+
+  // auto-sync pending local writes every 30s while signed in
+  useEffect(() => {
+    if (!user) return
+    startAutoSync(30_000)
+    return () => stopAutoSync()
+  }, [user])
+
+  const connectBle = async () => {
+    setBleStatus('connecting')
+    setError(null)
+    try {
+      await ble.connect('kwestnfc-READER')
+      setBleStatus('connected')
+      const mode = ble.connectionMode === 'bridge' ? 'local bridge' : 'Bluetooth'
+      showToast(`Reader connected (${mode})`)
+    } catch (e) {
+      setBleStatus('disconnected')
+      setError(e instanceof Error ? e.message : 'Could not connect to reader')
+    }
+  }
+  const disconnectBle = async () => {
+    try { await ble.disconnect() } catch {}
+    setBleStatus('disconnected')
+    showToast('Reader disconnected')
+  }
+
+  const handleLogin = async (role: Role) => {
+    const name = role === 'admin' ? 'Admin' : role === 'vendor' ? 'Vendor' : 'User'
+    setError(null)
+    // Try backend login for a real token (functional when server is running); fall back to local session.
+    try {
+      const res = await api.login(role, name)
+      if (res?.user) {
+        const u = { ...res.user, role } as SessionUser
+        try { localStorage.setItem('kwestpay_session', JSON.stringify(u)) } catch {}
+        setUser(u)
+        try { setLinkedCardUid(localStorage.getItem(`kwn_card_${u.uid}`) || '') } catch {}
+        setNotice(null)
+        setActiveNav('home')
+        showToast(`Signed in as ${name}`)
+        void refresh()
+        return
+      }
+    } catch {
+      // backend offline - fall back to local session
+    }
+    const u = loginAs(role, name)
+    setUser(u)
+    try { setLinkedCardUid(localStorage.getItem(`kwn_card_${u.uid}`) || '') } catch {}
+    setNotice(null)
+    setActiveNav('home')
+    showToast(`Signed in as ${name}`)
+    void refresh()
+  }
+  const onLogout = async () => {
+    try { await api.logout() } catch {}
+    try { localStorage.removeItem('kwn_api_token') } catch {}
+    authLogout()
+    setUser(null)
+    setActiveNav('home')
+  }
+
+  const totalBalance = useMemo(() => cards.reduce((s, c) => s + (Number(c.points) || 0), 0), [cards])
+  const myCard = useMemo(() => {
+    if (linkedCardUid) return cards.find((c) => c.uid.toLowerCase() === linkedCardUid.toLowerCase()) ?? { uid: linkedCardUid, points: 0, seq: 0, status: 'active' as const }
+    return cards[0] ?? null
+  }, [cards, linkedCardUid])
+  const recent = useMemo(() => records.slice(0, 6), [records])
+  const roleLabel = user ? (user.role === 'admin' ? 'Admin' : user.role === 'vendor' ? 'Vendor' : 'User') : ''
+
+  const saveLinkedCard = async () => {
+    const uid = linkInput.trim()
+    if (!uid || !user) { setError('Enter your card UID.'); return }
+    try { localStorage.setItem(`kwn_card_${user.uid}`, uid) } catch {}
+    setLinkedCardUid(uid)
+    setFreezeUid(uid)
+    setLinkInput('')
+    setError(null)
+    showToast('Card linked')
+    try {
+      const res: any = await api.cards.get(uid)
+      const card = res?.card ?? res
+      if (card?.uid) {
+        setCards((prev) => {
+          const rest = prev.filter((c) => c.uid !== card.uid)
+          return [card as CardRecord, ...rest]
+        })
+      }
+    } catch { /* will refresh */ }
+    void refresh()
+  }
+
+  const unlinkCard = () => {
+    if (!user) return
+    try { localStorage.removeItem(`kwn_card_${user.uid}`) } catch {}
+    setLinkedCardUid('')
+    showToast('Card unlinked')
+  }
+
+  const doIssue = async () => {
+    if (!user || !can(user, 'card:issue')) return
+    setBusy(true); setError(null); setNotice(null)
+    const pts = parseInt(issuePts, 10) || 5000
+    const type = issueType === 'admin' ? 1 : 0
+    try {
+      if (ble.isConnected) {
+        await ble.sendCommand({ op: 'issue', pts, type })
+        setNotice(`Issue command sent. Tap a blank card (${pts} pts).`)
+      } else {
+        await api.cards.issue(`pending-${Date.now().toString(36)}`, pts, issueType)
+        setNotice(`Card issued (${pts} pts).`)
+      }
+      setModal(null); await refresh()
+    } catch (e) { setError(e instanceof Error ? e.message : 'Issue failed') } finally { setBusy(false) }
+  }
+
+  const doDebit = async () => {
+    if (!user || !can(user, 'card:debit')) return
+    setBusy(true); setError(null); setNotice(null)
+    const price = parseInt(debitPrice, 10) || 200
+    const item = debitItem || 'trip'
+
+    // ----> offline‑first write (cached locally, synced later) <----
+    const { ok } = await apiWrite('/api/cards/debit', {
+      method: 'POST',
+      body: { uid: debitUid.trim(), price, item },
+    } as any)
+
+    if (ok) {
+      showToast('Charge cached locally – will sync when online')
+    } else {
+      showToast('Could not cache charge – network may be down')
+    }
+
+    setModal(null); await refresh()
+    setBusy(false)
+  }
+
+  const doCredit = async () => {
+    if (!user || !can(user, 'card:credit')) return
+    const uid = creditUid.trim()
+    if (!uid) { setError('Enter the card UID.'); return }
+    setBusy(true); setError(null); setNotice(null)
+    const pts = parseInt(creditPts, 10) || 200
+
+    // ----> offline‑first write <----
+    const { ok } = await apiWrite('/api/cards/credit', {
+      method: 'POST',
+      body: { uid, points: pts },
+    } as any)
+
+    if (ok) {
+      showToast('Credit cached locally – will sync when online')
+    } else {
+      showToast('Could not cache credit – network may be down')
+    }
+
+    setModal(null); await refresh()
+    setBusy(false)
+  }
+
+  const doFreeze = async () => {
+    if (!user || !can(user, 'card:freeze')) return
+    const uid = (freezeUid || myCard?.uid || linkedCardUid || '').trim()
+    if (!uid) { setError('No card to freeze.'); return }
+    setBusy(true); setError(null); setNotice(null)
+
+    // ----> offline‑first write <----
+    const { ok } = await apiWrite('/api/cards/block', {
+      method: 'POST',
+      body: { uid },
+    } as any)
+
+    if (ok) {
+      // update UI immediately so the user sees the freeze even before sync
+      setCards((prev) => prev.map((c) => c.uid.toLowerCase() === uid.toLowerCase() ? { ...c, status: 'blocked' } : c))
+      setNotice(`Card ${shortUid(uid)} frozen. Contact admin for a replacement.`)
+    } else {
+      setError('Could not freeze card – network unavailable; will try again when online')
+    }
+
+    setModal(null); await refresh()
+    setBusy(false)
+  }
+
+  const doSyncNow = async () => {
+    try {
+      const left = await syncNow()
+      showToast(left === 0 ? 'All transactions synced' : `${left} item(s) still pending – will retry`)
+      void refresh()
+    } catch {
+      showToast('Sync failed – check your connection')
+    }
+  }
+
+  const clearEsc = async () => {
+    if (!ble.isConnected) { setError('Connect the reader first.'); return }
+    try { await ble.sendCommand({ op: 'esc_clear' }); showToast('Alert cleared') } catch (e) { setError(e instanceof Error ? e.message : 'Could not clear alert') }
+  }
+
+  if (!ready) {
+    return <div className="page" style={{ display: 'grid', placeItems: 'center', minHeight: '100vh' }}><div className="muted">Loading…</div></div>
+  }
+
+  if (!user) {
+    return (
+      <div className="auth">
+        <div className="auth__card">
+          <div className="auth__head">
+            <div className="brand" style={{ justifyContent: 'center' }}><Icon name="brand" />KwestPay</div>
+            <div className="auth__title">Welcome</div>
+            <div className="auth__sub">Sign in to continue.</div>
+          </div>
+          <div className="stack" style={{ gap: 12 }}>
+            <button className="btn btn--primary btn--block btn--lg" onClick={() => handleLogin('user')}>Continue as User</button>
+            <button className="btn btn--secondary btn--block btn--lg" onClick={() => handleLogin('vendor')}>Vendor sign in</button>
+            <button className="btn btn--ghost btn--block" onClick={() => handleLogin('admin')}>Admin</button>
+          </div>
+          <div className="alert alert--info" style={{ marginTop: 18 }}>
+            <div><strong>Secure access.</strong> Your balance and card controls are available after sign in.</div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const vendor = isVendor(user)
+  const admin = isAdmin(user)
+  const userRole = isUser(user)
+  const navItems: { id: NavId; icon: string; label: string }[] = [
+    { id: 'home', icon: 'home', label: 'Home' },
+    { id: 'cards', icon: 'card', label: userRole ? 'My card' : 'Cards' },
+    { id: 'activity', icon: 'receipt', label: 'Activity' },
+    { id: 'account', icon: 'user', label: 'Account' },
+  ]
+
+  return (
+    <div className="page">
+      <aside className="sidebar">
+        <div className="brand"><Icon name="brand" />KwestPay</div>
+        <nav className="nav" aria-label="Main navigation">
+          {navItems.map((item) => (
+            <button key={item.id} className={`nav-item${activeNav === item.id ? ' active' : ''}`} onClick={() => setActiveNav(item.id)}>
+              <Icon name={item.icon} />{item.label}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-bottom">
+          {!userRole && <button className="nav-item" onClick={() => setModal('reader')}><Icon name="support" />Reader status</button>}
+          <p className="sidebar-foot">Campus payments.<br />All in one place.</p>
+        </div>
+      </aside>
+
+      <main className="main">
+        <div className="mobile-brand row row--between">
+          <div className="brand"><Icon name="brand" />KwestPay</div>
+          <div className="row">
+            {!isOnline && <span className="pill pill--warn">Offline</span>}
+            <span className="pill pill--role">{roleLabel}</span>
+            {!userRole && <button className="icon-btn" aria-label="Status" onClick={() => setModal('reader')}><Icon name="bell" /></button>}
+          </div>
+        </div>
+
+        <header className="topbar row row--between">
+          <div>
+            <h1>{activeNav === 'home' ? `Welcome, ${user.name}` : activeNav === 'cards' ? (userRole ? 'My card' : 'Cards') : activeNav === 'activity' ? 'Activity' : 'Account'}</h1>
+            <p>{activeNav === 'home' ? 'Your campus payments, in one place.' : activeNav === 'cards' ? (userRole ? 'Link your card to view balance and manage it.' : 'Issued cards and balances.') : activeNav === 'activity' ? 'Recent transactions.' : 'Session and security.'}</p>
+          </div>
+          <div className="row">
+            {!isOnline && <span className="pill pill--warn">Offline</span>}
+            {isOnline && <button className="icon-btn" aria-label="Sync now" title="Sync pending transactions" onClick={doSyncNow}><Icon name="clock" /></button>}
+            {!userRole && <button className="icon-btn" aria-label="Reader status" onClick={() => setModal('reader')}><Icon name="bell" /></button>}
+            <button className="guest" onClick={onLogout} title="Sign out"><span className="avatar"><Icon name="user" /></span>{roleLabel}<Icon name="chevron" /></button>
+          </div>
+        </header>
+
+        {error && <div className="alert alert--err" style={{ marginBottom: 16 }}><div><strong>Error:</strong> {error}</div></div>}
+        {notice && !error && <div className="alert alert--ok" style={{ marginBottom: 16 }}><div>{notice}</div></div>}
+
+        {activeNav === 'home' && (
+          <>
+            <div className="summary">
+              <section className="wallet" aria-label="Balance">
+                <div className="row row--between">
+                  <span style={{ fontSize: 14 }}>{userRole ? 'Available balance' : 'Reader'}</span>
+                  <button className="icon-btn" aria-label={balanceHidden ? 'Show balance' : 'Hide balance'} onClick={() => setBalanceHidden((v) => !v)}><Icon name="eye" /></button>
+                </div>
+                <div>
+                  <div className="balance">{balanceHidden ? '••••••' : userRole ? `${fmtPts(myCard?.points ?? 0)} pts` : (bleStatus === 'connected' ? 'Connected' : bleStatus === 'connecting' ? 'Connecting…' : 'Not connected')}</div>
+                  <div style={{ marginTop: 8, fontSize: 13, opacity: 0.9 }}>
+                    {userRole ? (linkedCardUid ? `Card ${shortUid(linkedCardUid)} · ${myCard?.status ?? 'active'}` : 'No card linked yet') : `${reader?.terminal ?? 'kwestnfc-READER'} · ${reader?.online ? 'online' : 'local'}`}
+                  </div>
+                </div>
+                <div className="row">
+                  {userRole ? (
+                    <>
+                      <button className="button" style={{ background: 'white', color: 'var(--green)' }} onClick={() => { void refresh(); showToast('Balance updated'); }}><Icon name="clock" />Refresh</button>
+                      <button className="button secondary" onClick={() => { setFreezeUid(myCard?.uid ?? linkedCardUid); setModal('freeze'); }}><Icon name="lock" />Freeze card</button>
+                    </>
+                  ) : bleStatus !== 'connected' ? (
+                    <button className="button" style={{ background: 'white', color: 'var(--green)' }} onClick={connectBle}><Icon name="nfc" />Connect reader</button>
+                  ) : (
+                    <button className="button secondary" onClick={disconnectBle}><Icon name="nfc" />Disconnect</button>
+                  )}
+                  {!userRole && <button className="button secondary" onClick={() => setModal('reader')}><Icon name="shield" />Status</button>}
+                </div>
+              </section>
+
+              <section className="reward" aria-label="Summary">
+                <div className="row">
+                  <div className="symbol"><Icon name={userRole ? 'shield' : 'spark'} /></div>
+                  <span style={{ fontSize: 14 }}>{userRole ? 'Card security' : 'Points in circulation'}</span>
+                </div>
+                <strong>{userRole ? (myCard?.status === 'blocked' ? 'Frozen' : (linkedCardUid ? 'Active' : 'No card')) : `${fmtPts(totalBalance)} pts`}</strong>
+                <p>{userRole ? (linkedCardUid ? 'Freeze your card instantly if it is lost or stolen.' : 'Link your card to see your balance and manage security.') : `${cards.length} card${cards.length === 1 ? '' : 's'} · ${records.length} transaction${records.length === 1 ? '' : 's'}`}</p>
+                <button className="button link" onClick={() => setActiveNav(userRole ? 'cards' : 'activity')} style={{ padding: 0 }}>
+                  {userRole ? 'Manage card' : 'View activity'} <Icon name="arrow" />
+                </button>
+              </section>
+            </div>
+
+            {!bannerDismissed && (
+              <aside className="guest-banner">
+                <div className="symbol"><Icon name={userRole ? 'shield' : 'nfc'} /></div>
+                <div className="copy">
+                  <strong>{userRole ? 'Your card, your control' : 'Local-first reader'}</strong>
+                  <p>{userRole ? 'Check your balance anytime. Freeze your card instantly if needed.' : 'Pair the reader over Bluetooth. Taps are saved on the reader and synced when online.'}</p>
+                </div>
+                <button className="button primary" onClick={() => { setBannerDismissed(true); if (!userRole) void connectBle(); else setActiveNav('cards'); }} style={{ whiteSpace: 'nowrap' }}>
+                  {userRole ? 'Link card' : 'Connect'}
+                </button>
+                <button className="close-small" onClick={() => setBannerDismissed(true)} aria-label="Dismiss"><Icon name="close" /></button>
+              </aside>
+            )}
+
+            <div className="workspace">
+              <div>
+                <section id="actions">
+                  <div className="section-heading">
+                    <h2>{userRole ? 'Quick actions' : 'Actions'}</h2>
+                    <p>{userRole ? 'Manage your card and view updates.' : admin ? 'Manage cards, charges, and top-ups.' : 'Charge customers and check reader status.'}</p>
+                  </div>
+                  <div className="tiles">
+                    {admin && (
+                      <>
+                        <button className="tile" onClick={() => setModal('issue')}><Icon name="plus" /><strong>Issue card</strong><small>Admin only</small></button>
+                        <button className="tile" onClick={() => setModal('credit')}><Icon name="spark" /><strong>Top up</strong><small>Add points</small></button>
+                        <button className="tile" onClick={() => setModal('debit')}><Icon name="card" /><strong>Charge</strong><small>Debit a tap</small></button>
+                        <button className="tile" onClick={() => { void refresh(); showToast('Synced'); }}><Icon name="clock" /><strong>Sync</strong><small>Refresh data</small></button>
+                      </>
+                    )}
+                    {vendor && (
+                      <>
+                        <button className="tile" onClick={() => setModal('debit')}><Icon name="card" /><strong>Charge</strong><small>Debit a tap</small></button>
+                        <button className="tile" onClick={() => setActiveNav('activity')}><Icon name="receipt" /><strong>Activity</strong><small>Recent charges</small></button>
+                        <button className="tile" onClick={() => setModal('reader')}><Icon name="nfc" /><strong>Reader</strong><small>Connection</small></button>
+                        <button className="tile" onClick={() => { void refresh(); showToast('Refreshed'); }}><Icon name="clock" /><strong>Refresh</strong><small>Latest status</small></button>
+                      </>
+                    )}
+                    {userRole && (
+                      <>
+                        <button className="tile" onClick={() => { void refresh(); showToast('Balance updated'); }}><Icon name="clock" /><strong>Refresh balance</strong><small>From server</small></button>
+                        <button className="tile" onClick={() => setActiveNav('activity')}><Icon name="receipt" /><strong>History</strong><small>Transactions</small></button>
+                        <button className="tile" onClick={() => { setFreezeUid(myCard?.uid ?? linkedCardUid); setModal('freeze'); }}><Icon name="lock" /><strong>Freeze card</strong><small>Secure your card</small></button>
+                        <button className="tile" onClick={() => setActiveNav('cards')}><Icon name="card" /><strong>My card</strong><small>Link or view</small></button>
+                      </>
+                    )}
+                  </div>
+                </section>
+              </div>
+
+              <div>
+                <section className="activity">
+                  <div className="row row--between" style={{ marginBottom: 0 }}>
+                    <h2 style={{ fontSize: 18, letterSpacing: '-.35px' }}>Recent activity</h2>
+                    <button className="button link small" style={{ fontSize: 12 }} onClick={() => setActiveNav('activity')}>View all <Icon name="arrow" /></button>
+                  </div>
+                  <ul className="activity-list">
+                    {recent.length === 0 ? (
+                      <li><span className="symbol"><Icon name="spark" /></span><div className="info"><strong>No activity yet</strong><small>{userRole ? 'Your transactions will appear here.' : 'Tap a card to see transactions.'}</small></div></li>
+                    ) : recent.map((r, i) => (
+                      <li key={r.id ?? `${r.uid ?? 'u'}-${r.seq ?? 0}-${i}`}>
+                        <span className="symbol"><Icon name={r.type === 'credit' || r.dom === 'credit' ? 'spark' : 'card'} /></span>
+                        <div className="info"><strong>{(r.type ?? r.dom ?? 'tx').toString()}</strong><small>{shortUid(r.uid ?? '')}</small></div>
+                        <div className="points"><strong>{r.type === 'debit' || r.dom === 'debit' ? '-' : '+'}{fmtPts(r.points ?? r.pts ?? 0)}</strong><small>pts</small></div>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              </div>
+            </div>
+          </>
+        )}
+
+        {activeNav === 'cards' && (
+          <section>
+
+            {userRole && (
+              <div className="card" style={{ marginBottom: 16 }}>
+                <div className="card__body stack" style={{ gap: 14 }}>
+                  <div className="row row--between row--wrap">
+                    <div>
+                      <div style={{ fontWeight: 700 }}>Link card</div>
+                      <div className="small muted">Enter your card UID to load your balance.</div>
+                    </div>
+                    {linkedCardUid && <span className="pill pill--ok">Linked</span>}
+                  </div>
+                  <div className="row row--wrap" style={{ alignItems: 'flex-end' }}>
+                    <label className="field" style={{ flex: '1 1 220px', minWidth: 0 }}>
+                      <span className="label">Card UID</span>
+                      <input className="input" value={linkInput} onChange={(e) => setLinkInput(e.target.value)} placeholder={linkedCardUid || 'e.g. 04A1B2C3D4'} />
+                    </label>
+                    <button className="btn btn--primary" onClick={saveLinkedCard}>Link card</button>
+                    {linkedCardUid && <button className="btn btn--ghost" onClick={unlinkCard}>Unlink</button>}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="card card--flush">
+              <div className="table-wrap">
+                {(userRole ? (linkedCardUid ? [myCard].filter(Boolean) : []) : cards).length === 0 ? (
+                  <div className="muted small" style={{ padding: 16 }}>{userRole ? 'No card linked yet. Enter your card UID above.' : 'No cards yet.'}</div>
+                ) : (
+                  <table className="table">
+                    <thead><tr><th>Card</th><th className="right">Balance</th><th>Status</th>{!userRole && <th>Seq</th>}</tr></thead>
+                    <tbody>
+                      {(userRole ? [myCard].filter(Boolean) : cards).map((c: any) => (
+                        <tr key={c.uid}>
+                          <td className="mono">{shortUid(c.uid)}</td>
+                          <td className="right mono">{fmtPts(c.points ?? 0)} pts</td>
+                          <td><span className={`pill ${c.status === 'active' || !c.status ? 'pill--ok' : 'pill--warn'}`}>{c.status === 'blocked' ? 'frozen' : (c.status ?? 'active')}</span></td>
+                          {!userRole && <td className="mono">{c.seq ?? 0}</td>}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+
+            {userRole && linkedCardUid && (
+              <div style={{ marginTop: 16 }}>
+                <button className="btn btn--danger" onClick={() => { setFreezeUid(linkedCardUid); setModal('freeze'); }}><Icon name="lock" /> Freeze card</button>
+              </div>
+            )}
+          </section>
+        )}
+
+        {activeNav === 'activity' && (
+          <section>
+            <div className="card card--flush">
+              <div className="table-wrap">
+                {records.length === 0 ? <div className="muted small" style={{ padding: 16 }}>No transactions yet.</div> : (
+                  <table className="table">
+                    <thead><tr><th>Time</th><th>Card</th><th>Type</th><th className="right">Points</th></tr></thead>
+                    <tbody>
+                      {records.map((r, i) => (
+                        <tr key={r.id ?? `${r.uid ?? 'u'}-${r.seq ?? 0}-${i}`}>
+                          <td className="small muted">{timeAgo(r.ts ?? 0)}</td>
+                          <td className="mono">{shortUid(r.uid ?? '')}</td>
+                          <td className="mono">{r.type ?? r.dom ?? '—'}</td>
+                          <td className="right mono">{r.type === 'debit' || r.dom === 'debit' ? '-' : '+'}{fmtPts(r.points ?? r.pts ?? 0)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {activeNav === 'account' && (
+          <section>
+            <div className="card">
+              <div className="card__body stack" style={{ gap: 14 }}>
+                <div className="row row--between"><span className="muted">Name</span><strong>{user.name}</strong></div>
+                <div className="row row--between"><span className="muted">Role</span><span className="pill pill--role">{roleLabel}</span></div>
+                {!userRole && <div className="row row--between"><span className="muted">Reader</span><span className={`pill ${bleStatus === 'connected' ? 'pill--ok' : 'pill--off'}`}>{bleStatus}</span></div>}
+                {userRole && <div className="row row--between"><span className="muted">Linked card</span><strong className="mono">{linkedCardUid ? shortUid(linkedCardUid) : 'None'}</strong></div>}
+                <div className="divider" />
+                <div className="row row--wrap" style={{ gap: 10 }}>
+                  {!userRole && <button className="btn btn--secondary" onClick={() => setModal('reader')}>Reader status</button>}
+                  {userRole && <button className="btn btn--secondary" onClick={() => setActiveNav('cards')}>Manage card</button>}
+                  <button className="btn btn--ghost" onClick={onLogout}>Sign out</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+      </main>
+
+      <nav className="bottomnav" aria-label="Mobile navigation">
+        {navItems.map((item) => (
+          <button key={item.id} className={activeNav === item.id ? 'active' : ''} onClick={() => setActiveNav(item.id)}>
+            <Icon name={item.icon} />{item.label}
+          </button>
+        ))}
+      </nav>
+
+      {modal === 'issue' && admin && (
+        <div className="dialog-overlay" onClick={(e) => e.target === e.currentTarget && setModal(null)}>
+          <div className="dialog" role="dialog" aria-modal="true">
+            <div className="dialog-head"><div><h2>Issue card</h2><p>Admin action. Set starting balance for a new card.</p></div><button className="close-small" onClick={() => setModal(null)} aria-label="Close"><Icon name="close" /></button></div>
+            <div className="dialog-body">
+              <div className="form-grid">
+                <label className="field"><span className="label">Points</span><input className="input" value={issuePts} onChange={(e) => setIssuePts(e.target.value)} inputMode="numeric" /></label>
+                <label className="field"><span className="label">Card type</span><select className="input" value={issueType} onChange={(e) => setIssueType(e.target.value as 'student' | 'admin')}><option value="student">student</option><option value="admin">admin</option></select></label>
+              </div>
+              <div className="notice">Connect the reader and tap a blank card to write it.</div>
+              <div className="dialog-actions"><button className="btn btn--secondary" onClick={() => setModal(null)}>Cancel</button><button className="btn btn--primary" disabled={busy} onClick={doIssue}>{busy ? 'Working…' : 'Issue card'}</button></div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {modal === 'debit' && (admin || vendor) && (
+        <div className="dialog-overlay" onClick={(e) => e.target === e.currentTarget && setModal(null)}>
+          <div className="dialog" role="dialog" aria-modal="true">
+            <div className="dialog-head"><div><h2>Charge</h2><p>Set price, then tap a card.</p></div><button className="close-small" onClick={() => setModal(null)} aria-label="Close"><Icon name="close" /></button></div>
+            <div className="dialog-body">
+              <div className="form-grid">
+                <label className="field"><span className="label">Item</span><input className="input" value={debitItem} onChange={(e) => setDebitItem(e.target.value)} /></label>
+                <label className="field"><span className="label">Price (pts)</span><input className="input" value={debitPrice} onChange={(e) => setDebitPrice(e.target.value)} inputMode="numeric" /></label>
+                <label className="field full"><span className="label">Card UID (optional)</span><input className="input" value={debitUid} onChange={(e) => setDebitUid(e.target.value)} placeholder="Leave empty for tap" /><span className="helper">Leave empty when using the reader tap flow.</span></label>
+              </div>
+              <div className="dialog-actions"><button className="btn btn--secondary" onClick={() => setModal(null)}>Cancel</button><button className="btn btn--primary" disabled={busy} onClick={doDebit}>{busy ? 'Working…' : 'Confirm charge'}</button></div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {modal === 'credit' && admin && (
+        <div className="dialog-overlay" onClick={(e) => e.target === e.currentTarget && setModal(null)}>
+          <div className="dialog" role="dialog" aria-modal="true">
+            <div className="dialog-head"><div><h2>Top up</h2><p>Admin action. Add points to a card.</p></div><button className="close-small" onClick={() => setModal(null)} aria-label="Close"><Icon name="close" /></button></div>
+            <div className="dialog-body">
+              <div className="form-grid">
+                <label className="field"><span className="label">Card UID</span><input className="input" value={creditUid} onChange={(e) => setCreditUid(e.target.value)} placeholder="e.g. 04A1B2C3" /></label>
+                <label className="field"><span className="label">Points</span><input className="input" value={creditPts} onChange={(e) => setCreditPts(e.target.value)} inputMode="numeric" /></label>
+              </div>
+              <div className="notice">Credit is queued and applied on the next tap of that card.</div>
+              <div className="dialog-actions"><button className="btn btn--secondary" onClick={() => setModal(null)}>Cancel</button><button className="btn btn--primary" disabled={busy} onClick={doCredit}>{busy ? 'Working…' : 'Top up'}</button></div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {modal === 'freeze' && userRole && (
+        <div className="dialog-overlay" onClick={(e) => e.target === e.currentTarget && setModal(null)}>
+          <div className="dialog" role="dialog" aria-modal="true" style={{ maxWidth: 520 }}>
+            <div className="dialog-head"><div><h2>Freeze card</h2><p>Use this if your card is lost or stolen.</p></div><button className="close-small" onClick={() => setModal(null)} aria-label="Close"><Icon name="close" /></button></div>
+            <div className="dialog-body">
+              <div className="stack" style={{ gap: 12 }}>
+                <label className="field"><span className="label">Card UID</span><input className="input" value={freezeUid} onChange={(e) => setFreezeUid(e.target.value)} placeholder="Card UID" /></label>
+                <div className="notice">Freezing blocks the card immediately. You’ll need an admin to issue a replacement.</div>
+                <div className="dialog-actions"><button className="btn btn--secondary" onClick={() => setModal(null)}>Cancel</button><button className="btn btn--danger" disabled={busy} onClick={doFreeze}>{busy ? 'Freezing…' : 'Freeze card'}</button></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {modal === 'reader' && (
+        <div className="dialog-overlay" onClick={(e) => e.target === e.currentTarget && setModal(null)}>
+          <div className="dialog" role="dialog" aria-modal="true" style={{ maxWidth: 560 }}>
+            <div className="dialog-head"><div><h2>Reader status</h2><p>Local reader connection.</p></div><button className="close-small" onClick={() => setModal(null)} aria-label="Close"><Icon name="close" /></button></div>
+            <div className="dialog-body">
+              <div className="stack" style={{ gap: 12 }}>
+                <div className="row row--between"><span className="muted">Connection</span><span className={`pill ${bleStatus === 'connected' ? 'pill--ok' : bleStatus === 'connecting' ? 'pill--warn' : 'pill--off'}`}>{bleStatus}</span></div>
+                <div className="row row--between"><span className="muted">Mode</span><strong>{ble.connectionMode ?? '—'}</strong></div>
+                <div className="row row--between"><span className="muted">Terminal</span><strong className="mono">{reader?.terminal ?? '—'}</strong></div>
+                <div className="row row--between"><span className="muted">Online</span><strong>{reader?.online ? 'Yes' : 'No'}</strong></div>
+                <div className="row row--between"><span className="muted">Pending sync</span><strong>{reader?.pending ?? 0}</strong></div>
+                <div className="row row--between"><span className="muted">Alerts</span><strong>{reader?.esc ?? 0}{reader?.esc_code ? ` (${reader.esc_code})` : ''}</strong></div>
+                <div className="divider" />
+                <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
+                  {bleStatus !== 'connected' ? <button className="btn btn--primary" onClick={connectBle}>Connect reader</button> : <button className="btn btn--secondary" onClick={disconnectBle}>Disconnect</button>}
+                  <button className="btn btn--secondary" onClick={() => { void refresh(); showToast('Refreshed'); }}>Refresh</button>
+                  {(admin || vendor) && <button className="btn btn--ghost" onClick={clearEsc}>Clear alert</button>}
+                </div>
+                <p className="small muted">Uses local BLE bridge when running (recommended). Falls back to Web Bluetooth in supported browsers.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toast && <div className="toast" role="status">{toast}</div>}
+    </div>
+  )
+}

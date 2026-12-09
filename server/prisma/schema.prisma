@@ -1,0 +1,62 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model User {
+  id        String   @id @default(uuid()) @db.Uuid
+  email     String   @unique @db.VarChar(160)
+  name      String   @db.VarChar(160)
+  role      String   @default("guest")
+  createdAt DateTime @default(now()) @db.Timestamp(3)
+}
+
+model Card {
+  id        String   @id @default(uuid()) @db.Uuid
+  uid       String   @unique @db.VarChar(32)
+  points    Int      @default(0)
+  balance   Int      @default(0)
+  status    String   @default("active")
+  userUid   String?  @db.VarChar(64)
+  lastSeen  Int?
+  seq       Int      @default(0)
+  createdAt Int     @default(0)
+}
+
+model Tx {
+  id       String   @id @default(uuid()) @db.Uuid
+  uid      String   @db.VarChar(32)
+  type     String
+  points   Int
+  balance  Int
+  seq      Int
+  terminal String  @db.VarChar(64)
+  ts       Int
+}
+
+model Escalation {
+  id    String   @id @default(uuid()) @db.Uuid
+  code  String   @db.VarChar(32)
+  uid   String   @db.VarChar(32)
+  count Int      @default(0)
+  ts    Int      @default(0)
+}
+
+model Grid {
+  id   String   @id @default("grid-1")
+  ver  Int      @default(1)
+  ttl  Int?
+  items Json
+}
+
+model ReaderConfig {
+  id      String  @id @default("cfg-1")
+  wifiSsid String?
+  wifiPass String?
+  issuePoints Int @default(5000)
+  issueType Int @default(0)
+}

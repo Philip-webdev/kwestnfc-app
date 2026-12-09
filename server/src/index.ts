@@ -1,0 +1,248 @@
+import { Router } from 'express'
+import { signToken, verifyToken, hasPermission, Role, User } from './rbac'
+import { store } from './store'
+import { readerSync } from './reader'
+
+const JWT_SECRET = process.env.KWN_JWT_SECRET || 'kwestnfc-dev-secret-change-me'
+
+// Idempotency guard for offline sync: localIds already applied in this process.
+// (For multi-instance production, persist this in the DB instead.)
+const appliedLocalIds = new Set<string>()
+
+const users: User[] = [
+  { uid: 'admin-1', name: 'Kwest Admin', role: 'admin', token: 'admin', expiresAt: Date.now() + 8 * 60 * 60 * 1000 },
+  { uid: 'driver-1', name: 'Fleet Driver', role: 'driver', token: 'driver', expiresAt: Date.now() + 8 * 60 * 60 * 1000 },
+  { uid: 'student-1', name: 'Student', role: 'student', token: 'student', expiresAt: Date.now() + 8 * 60 * 60 * 1000 },
+]
+
+export function createRoutes(): Router {
+  const router = Router()
+
+  router.post('/api/auth/login', (req, res) => {
+    const { role, name } = req.body ?? {}
+    const allowed: Role[] = ['admin', 'vendor', 'user', 'driver', 'student', 'guest']
+    const r = (allowed.includes(role as Role) ? role : 'user') as Role
+    const safeName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : r
+    const u: User = { uid: `${r}-1`, name: safeName, role: r, token: '', expiresAt: Date.now() + 8 * 60 * 60 * 1000 }
+    const token = signToken(u, JWT_SECRET)
+    res.json({ token, user: { ...u, token } })
+  })
+
+  router.post('/api/auth/logout', (req, res) => {
+    res.json({ ok: true })
+  })
+
+  router.get('/api/me', (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    return res.json({ user })
+  })
+
+  router.get('/api/session', (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.json({ user: null })
+    return res.json({ user })
+  })
+
+  router.get('/api/cards', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:view') && !hasPermission(user.role, 'report:view')) {
+      return res.status(403).json({ ok: false, error: 'forbidden' })
+    }
+    return res.json({ cards: await store.listCards() })
+  })
+
+  router.post('/api/cards', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:issue') && !hasPermission(user.role, 'card:debit')) {
+      return res.status(403).json({ ok: false, error: 'forbidden' })
+    }
+    const { uid, points, cardType } = req.body ?? {}
+    if (!uid || !points) return res.status(400).json({ ok: false, error: 'bad_request' })
+    const cards = await store.issue(String(uid), Number(points), String(cardType || 'student') === 'admin' ? 'admin' : 'student')
+    return res.json({ cards })
+  })
+
+  router.post('/api/cards/debit', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:debit')) return res.status(403).json({ ok: false, error: 'forbidden' })
+    const { uid, price, item } = req.body ?? {}
+    if (!uid || !price) return res.status(400).json({ ok: false, error: 'bad_request' })
+    const txs = await store.debit(String(uid), Number(price), String(item || 'trip'))
+    return res.json({ txs })
+  })
+
+  router.post('/api/cards/credit', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:credit')) return res.status(403).json({ ok: false, error: 'forbidden' })
+    const { uid, points } = req.body ?? {}
+    if (!uid || !points) return res.status(400).json({ ok: false, error: 'bad_request' })
+    const txs = await store.credit(String(uid), Number(points))
+    return res.json({ txs })
+  })
+
+  router.post('/api/cards/block', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:block') && !hasPermission(user.role, 'card:freeze')) return res.status(403).json({ ok: false, error: 'forbidden' })
+    const { uid } = req.body ?? {}
+    if (!uid) return res.status(400).json({ ok: false, error: 'bad_request' })
+    const card = await store.block(String(uid))
+    return res.json({ ok: true, card })
+  })
+
+  router.post('/api/cards/unblock', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:unblock') && !hasPermission(user.role, 'user:manage')) return res.status(403).json({ ok: false, error: 'forbidden' })
+    const { uid } = req.body ?? {}
+    if (!uid) return res.status(400).json({ ok: false, error: 'bad_request' })
+    const card = await store.unblock(String(uid))
+    return res.json({ ok: true, card })
+  })
+
+  router.get('/api/cards/:uid', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    const card = await store.getCard(String(req.params.uid))
+    return res.json({ card })
+  })
+
+  router.get('/api/reader/status', (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    const online = process.env.KWN_NET_ONLINE !== 'false'
+    const last = readerSync.getState()
+    return res.json({
+      terminal: process.env.KWN_TERMINAL_ID || 'kwestnfc-READER',
+      pending: 0,
+      grid: 1,
+      online,
+      tx: 0,
+      esc: 0,
+      esc_code: '',
+      esc_uid: '',
+      readerState: last,
+    })
+  })
+
+  router.get('/api/reader/sync', (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    const last = readerSync.getState()
+    return res.json({ reader: last })
+  })
+
+  router.get('/api/reader/records', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    return res.json({ records: await store.listTxs() })
+  })
+
+  router.post('/api/reader/command', (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    const { op } = req.body ?? {}
+    if (op === 'wifi') {
+      // store creds in env-level store for later net_sync use
+      return res.json({ ok: true })
+    }
+    if (op === 'esc_clear') {
+      return res.json({ ok: true })
+    }
+    return res.json({ ok: true, op })
+  })
+
+  // Offline-first sync: applies a batch of writes queued in the browser's
+  // IndexedDB while the device was offline. Body:
+  //   [{ localId, op: 'POST', uid, payload: { ...original request body } }]
+  // Each entry is applied exactly once and reported back by localId.
+  router.post('/api/sync/pending', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    const items = Array.isArray(req.body) ? req.body : []
+    const processed: Array<{ localId: string; ok: boolean; error?: string }> = []
+    for (const it of items) {
+      const localId = String(it?.localId ?? '')
+      const payload = it?.payload ?? {}
+      const uid = String(payload?.uid ?? it?.uid ?? '')
+      try {
+        if (!uid) throw new Error('missing_uid')
+        // idempotency: skip writes whose exact localId was already applied
+        if (localId && appliedLocalIds.has(localId)) {
+          processed.push({ localId, ok: true })
+          continue
+        }
+        // dispatch on the original request path recorded as op/path
+        const path = String(it?.path ?? it?.op ?? '')
+        if (path.includes('/debit')) {
+          if (!hasPermission(user.role, 'card:debit')) throw new Error('forbidden')
+          await store.debit(uid, Number(payload.price), String(payload.item ?? 'trip'))
+        } else if (path.includes('/credit')) {
+          if (!hasPermission(user.role, 'card:credit')) throw new Error('forbidden')
+          await store.credit(uid, Number(payload.points))
+        } else if (path.includes('/block')) {
+          if (!hasPermission(user.role, 'card:block') && !hasPermission(user.role, 'card:freeze')) throw new Error('forbidden')
+          await store.block(uid)
+        } else if (path.includes('/unblock')) {
+          if (!hasPermission(user.role, 'card:unblock') && !hasPermission(user.role, 'user:manage')) throw new Error('forbidden')
+          await store.unblock(uid)
+        } else {
+          throw new Error('unknown_op')
+        }
+        if (localId) appliedLocalIds.add(localId)
+        processed.push({ localId, ok: true })
+      } catch (e) {
+        processed.push({ localId, ok: false, error: e instanceof Error ? e.message : 'failed' })
+      }
+    }
+    return res.json({ ok: true, processed })
+  })
+
+  return router
+}
+
+export function createApp() {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const express = require('express')
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const cors = require('cors')
+  const app = express()
+  app.use(cors())
+  app.use(express.json({ limit: '64kb' }))
+  app.use(createRoutes())
+  app.get('/health', (_req: any, res: any) => res.json({ ok: true }))
+  return app
+}

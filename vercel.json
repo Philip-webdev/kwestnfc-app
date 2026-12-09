@@ -1,0 +1,17 @@
+{
+  "services": {
+    "kwestnfc-web": {
+      "root": ".",
+      "framework": "nextjs"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": {
+        "type": "service",
+        "service": "kwestnfc-web"
+      }
+    }
+  ]
+}

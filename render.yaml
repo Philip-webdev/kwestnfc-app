@@ -1,0 +1,33 @@
+databases:
+  - name: kwestnfc-db
+    databaseName: kwestnfc
+    user: kwestnfc
+    plan: free
+
+services:
+  - type: web
+    name: kwestnfc-backend
+    runtime: node
+    plan: starter
+    rootDir: server
+    buildCommand: npm install && npx prisma generate && npm run build
+    # db push is idempotent: it creates/updates the tables on first boot and is
+    # a no-op afterwards. Switch to `prisma migrate deploy` once you start
+    # committing migrations.
+    startCommand: npx prisma db push --skip-generate && npm start
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: kwestnfc-db
+          property: connectionString
+      - key: KWN_JWT_SECRET
+        generateValue: true
+      - key: MQTT_URL
+        value: mqtt://mqtt.kwestpay.com:8883
+      - key: MQTT_TOPIC
+        value: kwestnfc/terminal
+      - key: KWN_TERMINAL_ID
+        value: kwestnfc-READER-001
+      - key: KWN_NET_ONLINE
+        value: "true"
