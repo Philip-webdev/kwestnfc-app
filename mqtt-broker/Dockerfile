@@ -1,5 +1,5 @@
-FROM hivemq/hivemq4:4.57.0
+FROM eclipse-mosquitto:2
 
-# Render routes a single public HTTP port. Put the MQTT-over-WebSocket
-# listener on 8080 (the routed port) and move the Control Center to 8081.
-COPY config.xml /opt/hivemq/conf/config.xml
+# Single public HTTP port: Render routes to the WebSocket listener on 8080.
+# Plain MQTT stays on 1883 for clients on the same private network.
+COPY mosquitto.conf /mosquitto/config/mosquitto.conf

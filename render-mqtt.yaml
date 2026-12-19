@@ -1,14 +1,14 @@
-# HiveMQ MQTT broker blueprint (separate from render.yaml so it can be
-# deployed on its own Render account).
+# MQTT broker blueprint (separate from render.yaml so it can be deployed on
+# its own Render account).
 #
-# The image is built from mqtt-broker/Dockerfile, which moves HiveMQ's
-# MQTT-over-WebSocket listener onto port 8080 (the single port Render routes
-# publicly) at path /mqtt, and the Control Center to 8081.
+# Mosquitto built from mqtt-broker/Dockerfile: MQTT over WebSocket on 8080
+# (the one port Render routes publicly, path /mqtt) plus plain MQTT on 1883
+# for private-network clients.
 #
 # Caveats on Render free instances:
-#  - 512 MB RAM: the HiveMQ JVM is near the limit.
-#  - Free instances sleep after ~15 min idle, which drops MQTT clients.
-#  - Clients connect with wss://<host>/mqtt (not raw 1883).
+#  - Free instances sleep after ~15 min idle, which drops MQTT clients
+#    (they reconnect, but there is a wake-up delay).
+#  - Clients connect with wss://<host>/mqtt, not raw 1883.
 services:
   - type: web
     name: kwestnfc-hivemq
@@ -17,8 +17,3 @@ services:
     region: oregon
     dockerfilePath: ./mqtt-broker/Dockerfile
     dockerContext: ./mqtt-broker
-    envVars:
-      - key: HIVEMQ_LICENSE_KEY
-        value: M4H8GQ-9486C055-4FF8-4726-9E3D-A2334EDCE3B5
-      - key: HIVEMQ_LOG_BASED_CLUSTERING_ENABLED
-        value: "true"
