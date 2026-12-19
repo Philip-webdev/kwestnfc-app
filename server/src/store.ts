@@ -106,7 +106,7 @@ export const store = {
     seq: number; terminal: string; ts: number;
   }): Promise<TxRecord | null> {
     const existing = await (prisma as any).tx.findFirst({
-      where: { uid: input.uid, seq: input.seq },
+      where: { terminal: input.terminal, uid: input.uid, seq: input.seq },
     })
     if (existing) return null
     const row = await (prisma as any).tx.create({ data: input })

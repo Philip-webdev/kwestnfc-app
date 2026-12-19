@@ -83,6 +83,7 @@ export async function getStatus(): Promise<{ online: boolean; lastSync: number }
 // reader records (tap data) – kept until the backend accepts them
 
 export type StoredReaderRecord = {
+  terminal?: string
   seq?: number
   uid?: string
   pts?: number
@@ -94,7 +95,7 @@ export type StoredReaderRecord = {
 export async function saveReaderRecord(rec: StoredReaderRecord): Promise<string> {
   const db = await _ensureDb()
   const tx = db.transaction('records', 'readwrite')
-  const key = `${rec.uid ?? 'u'}-${rec.seq ?? 0}`
+  const key = `${rec.terminal ?? 't'}-${rec.uid ?? 'u'}-${rec.seq ?? 0}`
   await tx.objectStore('records').put(rec, key)
   await tx.done
   return key

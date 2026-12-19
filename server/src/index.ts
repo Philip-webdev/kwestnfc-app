@@ -187,7 +187,8 @@ export function createRoutes(): Router {
           points: Number(r?.pts ?? r?.points ?? 0),
           balance: Number(r?.balance ?? r?.sq ?? 0),
           seq: Number(r?.seq ?? 0),
-          terminal: process.env.KWN_TERMINAL_ID || 'kwestnfc-READER',
+          // the reader that produced the record, so multiple terminals stay distinct
+          terminal: String(r?.terminal ?? process.env.KWN_TERMINAL_ID ?? 'kwestnfc-READER'),
           ts: Number(r?.ts ?? 0) || Math.floor(Date.now() / 1000),
         })
         if (out) saved++

@@ -147,7 +147,7 @@ export default function HomePage() {
   }, [refresh])
 
   const toDisplayRecord = (r: any) => ({
-    id: `ble-${r?.uid ?? 'u'}-${r?.seq ?? 0}`,
+    id: `ble-${r?.terminal ?? 't'}-${r?.uid ?? 'u'}-${r?.seq ?? 0}`,
     seq: r?.seq,
     uid: r?.uid,
     pts: r?.pts,
@@ -193,8 +193,9 @@ export default function HomePage() {
         })
       }
     })
-    const offRec = ble.onRecords((r: any) => {
-      console.warn('[app] record', JSON.stringify(r))
+    const offRec = ble.onRecords((raw: any) => {
+      // tag the record with the reader that produced it (multi-terminal)
+      const r = { terminal: reader?.terminal ?? ble.connectionMode ?? 'READER', ...raw }
       setNotice(`Record received: ${r?.dom ?? 'tap'} ${r?.pts ?? ''} pts (seq ${r?.seq ?? '?'})`)
       // Persist first – IndexedDB survives reloads and backend outages.
       void saveReaderRecord(r)
@@ -212,7 +213,7 @@ export default function HomePage() {
       if (!rows.length) return
       setRecords((prev) => {
         const known = new Set(prev.map((p) => p.id))
-        const restored = rows.filter((r) => !known.has(`ble-${r.rec.uid ?? 'u'}-${r.rec.seq ?? 0}`)).map((r) => toDisplayRecord(r.rec))
+        const restored = rows.filter((r) => !known.has(`ble-${r.rec.terminal ?? 't'}-${r.rec.uid ?? 'u'}-${r.rec.seq ?? 0}`)).map((r) => toDisplayRecord(r.rec))
         return [...restored, ...prev].slice(0, 300)
       })
     }).catch(() => {})
