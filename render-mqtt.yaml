@@ -19,4 +19,9 @@ services:
         value: M4H8GQ-9486C055-4FF8-4726-9E3D-A2334EDCE3B5
       - key: HIVEMQ_LOG_BASED_CLUSTERING_ENABLED
         value: "true"
+      # Route the public HTTP port to HiveMQ's MQTT-over-WebSocket listener
+      # (8000) instead of the Control Center (8080), so clients can reach
+      # wss://<host>/mqtt. Raw MQTT 1883 is not exposed by Render.
+      - key: PORT
+        value: "8000"
     healthCheckPath: /
