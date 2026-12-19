@@ -1,0 +1,5 @@
+# MQTT over WebSocket on the port Render routes publicly.
+# Clients connect with wss://<host>/mqtt.
+listener __PORT__
+protocol websockets
+allow_anonymous true

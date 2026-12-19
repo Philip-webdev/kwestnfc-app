@@ -1,5 +1,7 @@
 FROM eclipse-mosquitto:2
 
-# Single public HTTP port: Render routes to the WebSocket listener on 8080.
-# Plain MQTT stays on 1883 for clients on the same private network.
-COPY mosquitto.conf /mosquitto/config/mosquitto.conf
+# Render routes the public URL to the port it passes in $PORT, so the
+# WebSocket listener is generated from that value at startup.
+COPY mosquitto.conf.template /mosquitto/config/
+COPY entrypoint.sh /entrypoint.sh
+ENTRYPOINT ["sh", "/entrypoint.sh"]
