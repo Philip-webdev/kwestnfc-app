@@ -1,0 +1,22 @@
+# HiveMQ MQTT broker blueprint (separate from render.yaml so it can be
+# deployed on its own Render account).
+#
+# Caveats on Render free instances:
+#  - 512 MB RAM: the HiveMQ 4 JVM may run out of memory.
+#  - Free instances sleep after ~15 min idle, which drops MQTT clients.
+#  - Only one HTTP port is routed publicly, so MQTT is reachable only via
+#    the broker's MQTT-over-WebSocket listener (path /mqtt), not raw 1883.
+services:
+  - type: web
+    name: kwestnfc-hivemq
+    runtime: image
+    plan: free
+    region: oregon
+    image:
+      url: docker.io/hivemq/hivemq4:4.57.0
+    envVars:
+      - key: HIVEMQ_LICENSE_KEY
+        value: M4H8GQ-9486C055-4FF8-4726-9E3D-A2334EDCE3B5
+      - key: HIVEMQ_LOG_BASED_CLUSTERING_ENABLED
+        value: "true"
+    healthCheckPath: /
