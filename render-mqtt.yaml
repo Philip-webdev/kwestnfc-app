@@ -1,27 +1,24 @@
 # HiveMQ MQTT broker blueprint (separate from render.yaml so it can be
 # deployed on its own Render account).
 #
+# The image is built from mqtt-broker/Dockerfile, which moves HiveMQ's
+# MQTT-over-WebSocket listener onto port 8080 (the single port Render routes
+# publicly) at path /mqtt, and the Control Center to 8081.
+#
 # Caveats on Render free instances:
-#  - 512 MB RAM: the HiveMQ 4 JVM may run out of memory.
+#  - 512 MB RAM: the HiveMQ JVM is near the limit.
 #  - Free instances sleep after ~15 min idle, which drops MQTT clients.
-#  - Only one HTTP port is routed publicly, so MQTT is reachable only via
-#    the broker's MQTT-over-WebSocket listener (path /mqtt), not raw 1883.
+#  - Clients connect with wss://<host>/mqtt (not raw 1883).
 services:
   - type: web
     name: kwestnfc-hivemq
-    runtime: image
+    runtime: docker
     plan: free
     region: oregon
-    image:
-      url: docker.io/hivemq/hivemq4:4.57.0
+    dockerfilePath: ./mqtt-broker/Dockerfile
+    dockerContext: ./mqtt-broker
     envVars:
       - key: HIVEMQ_LICENSE_KEY
         value: M4H8GQ-9486C055-4FF8-4726-9E3D-A2334EDCE3B5
       - key: HIVEMQ_LOG_BASED_CLUSTERING_ENABLED
         value: "true"
-      # Route the public HTTP port to HiveMQ's MQTT-over-WebSocket listener
-      # (8000) instead of the Control Center (8080), so clients can reach
-      # wss://<host>/mqtt. Raw MQTT 1883 is not exposed by Render.
-      - key: PORT
-        value: "8000"
-    healthCheckPath: /
