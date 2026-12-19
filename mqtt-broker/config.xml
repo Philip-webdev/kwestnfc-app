@@ -16,12 +16,9 @@
             <allow-extensions>true</allow-extensions>
         </websocket-listener>
     </listeners>
+    <!-- Disabled: Render must route the single public port to the
+         MQTT-over-WebSocket listener (8080), not the Control Center. -->
     <control-center>
-        <listeners>
-            <http>
-                <port>8081</port>
-                <bind-address>0.0.0.0</bind-address>
-            </http>
-        </listeners>
+        <enabled>false</enabled>
     </control-center>
 </hivemq>
