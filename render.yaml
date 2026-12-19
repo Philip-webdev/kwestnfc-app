@@ -24,7 +24,7 @@ services:
       - key: KWN_JWT_SECRET
         generateValue: true
       - key: MQTT_URL
-        value: mqtt://mqtt.kwestpay.com:8883
+        value: wss://kwestnfc-hivemq-3j0u.onrender.com/mqtt
       - key: MQTT_TOPIC
         value: kwestnfc/terminal
       - key: KWN_TERMINAL_ID
