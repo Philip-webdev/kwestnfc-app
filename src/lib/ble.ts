@@ -1,10 +1,13 @@
 /* ==========================================================================
    Reader link client for the KwestPay NFC reader.
 
-   Modes:
-   - Local BLE bridge (preferred): talks to localhost bridge process which
-     connects to the reader over BLE. Works without Web Bluetooth and without
-     internet. See bridge/ble_bridge.py.
+   Modes (picked automatically):
+   - Native (preferred on phones): Capacitor Android app with the
+     @capacitor-community/bluetooth-le plugin. Uses the OS Bluetooth stack, so
+     the reader can be paired normally; the chosen device is remembered and
+     reconnects without a picker.
+   - Local BLE bridge: talks to a localhost bridge process which connects to
+     the reader over BLE. Works without Web Bluetooth and without internet.
    - Web Bluetooth (fallback): direct browser BLE connection.
 
    UUIDs mirror firmware/kwestnfc/main/sync/ble_link.c:
@@ -20,6 +23,7 @@ const STAT = '51b70004-6d3a-4a19-9f5c-1c2b3d4e5f60'
 const GRID = '51b70005-6d3a-4a19-9f5c-1c2b3d4e5f60'
 
 const BRIDGE_URL = process.env.NEXT_PUBLIC_BLE_BRIDGE_URL ?? 'http://127.0.0.1:8788'
+const NATIVE_DEVICE_KEY = 'kwn_native_device'
 
 type BTChar = {
   uuid: string
@@ -31,7 +35,21 @@ type BTChar = {
   addEventListener: (t: string, fn: (e: any) => void) => void
 }
 
-export type ReaderLinkMode = 'bridge' | 'webbluetooth' | null
+export type ReaderLinkMode = 'native' | 'bridge' | 'webbluetooth' | null
+
+function isNativeApp(): boolean {
+  const cap = (globalThis as any).Capacitor
+  return !!cap?.isNativePlatform?.()
+}
+
+function decode(dv: DataView): string {
+  return new TextDecoder().decode(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength))
+}
+
+function encode(text: string): DataView {
+  const bytes = new TextEncoder().encode(text)
+  return new DataView(bytes.buffer)
+}
 
 export class BLEManager {
   private device: any = null
@@ -42,9 +60,11 @@ export class BLEManager {
   private cmdChar: BTChar | null = null
   private statusHandlers: Array<(s: ReaderStatus) => void> = []
   private tapHandlers: Array<(r: unknown) => void> = []
+  private recordHandlers: Array<(r: unknown) => void> = []
   private connectedFlag = false
   private mode: ReaderLinkMode = null
   private ws: WebSocket | null = null
+  private nativeDeviceId: string | null = null
 
   get isConnected(): boolean {
     return this.connectedFlag
@@ -58,6 +78,19 @@ export class BLEManager {
     for (const h of [...this.statusHandlers]) h(s)
   }
 
+  private handleStatusText(raw: string): void {
+    try {
+      this.emitStatus(JSON.parse(raw) as ReaderStatus)
+    } catch { /* ignore malformed frames */ }
+  }
+
+  private handleRecordsText(raw: string): void {
+    try {
+      const list = JSON.parse(raw)
+      if (Array.isArray(list)) for (const r of list) for (const h of [...this.recordHandlers]) h(r)
+    } catch { /* ignore malformed frames */ }
+  }
+
   async bridgeAvailable(): Promise<boolean> {
     try {
       const res = await fetch(`${BRIDGE_URL}/health`, { method: 'GET' })
@@ -69,15 +102,69 @@ export class BLEManager {
     }
   }
 
-  async connect(name = 'kwestnfc-READER'): Promise<void> {
-    // Prefer local bridge (works without Web Bluetooth / without internet).
+  async connect(name = 'kwestnfc-READER-001'): Promise<void> {
+    // 1. Native app (Android) – OS-level Bluetooth, remember the device.
+    if (isNativeApp()) {
+      await this.connectNative(name)
+      return
+    }
+    // 2. Local bridge on the same machine.
     if (await this.bridgeAvailable()) {
       await this.connectBridge(name)
       return
     }
+    // 3. Web Bluetooth fallback.
     await this.connectWebBluetooth(name)
   }
 
+  // -------------------------------------------------------------------------
+  // native (Capacitor Android)
+  // -------------------------------------------------------------------------
+  private async connectNative(name: string): Promise<void> {
+    const { BleClient } = await import('@capacitor-community/bluetooth-le')
+    await BleClient.initialize({ androidNeverForLocation: true })
+
+    let deviceId: string | null = null
+    try { deviceId = localStorage.getItem(NATIVE_DEVICE_KEY) } catch {}
+
+    if (deviceId) {
+      try {
+        await BleClient.connect(deviceId, () => { this.connectedFlag = false })
+      } catch {
+        deviceId = null
+      }
+    }
+    if (!deviceId) {
+      // Normal OS picker – pair once, then it is remembered. Filter only
+      // on the advertised service UUID: the name is in the scan response
+      // and some Android stacks drop it during filtered scans.
+      const dev = await BleClient.requestDevice({
+        services: [SERVICE],
+        optionalServices: [RECS, CMD, STAT, GRID],
+      })
+      void name
+      deviceId = dev.deviceId
+      try { localStorage.setItem(NATIVE_DEVICE_KEY, deviceId) } catch {}
+      await BleClient.connect(deviceId, () => { this.connectedFlag = false })
+    }
+    this.nativeDeviceId = deviceId
+
+    await BleClient.startNotifications(deviceId, SERVICE, STAT, (v: DataView) => this.handleStatusText(decode(v)))
+    await BleClient.startNotifications(deviceId, SERVICE, RECS, (v: DataView) => this.handleRecordsText(decode(v)))
+
+    // initial status read
+    try {
+      const dv = await BleClient.read(deviceId, SERVICE, STAT)
+      this.handleStatusText(decode(dv))
+    } catch { /* notify will follow */ }
+
+    this.mode = 'native'
+    this.connectedFlag = true
+  }
+
+  // -------------------------------------------------------------------------
+  // local bridge
+  // -------------------------------------------------------------------------
   private async connectBridge(name: string): Promise<void> {
     const res = await fetch(`${BRIDGE_URL}/connect`, {
       method: 'POST',
@@ -103,29 +190,39 @@ export class BLEManager {
       try {
         const msg = JSON.parse(String(ev.data))
         if (msg?.type === 'status' && msg.data) this.emitStatus(msg.data as ReaderStatus)
+        if (msg?.type === 'records') {
+          const list = Array.isArray(msg.data) ? msg.data : []
+          for (const r of list) for (const h of [...this.recordHandlers]) h(r)
+        }
         if (msg?.type === 'connection') {
           this.connectedFlag = !!msg.connected
-          if (!msg.connected) this.emitStatus({
-            terminal: this.device?.name || 'kwestnfc-READER', pending: 0, grid: 0, online: false, tx: 0, esc: 0, esc_code: '', esc_uid: '',
-          })
         }
       } catch { /* ignore */ }
     }
     ws.onclose = () => {
-      if (this.mode === 'bridge') {
-        this.connectedFlag = false
-      }
+      if (this.mode === 'bridge') this.connectedFlag = false
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Web Bluetooth
+  // -------------------------------------------------------------------------
   private async connectWebBluetooth(name: string): Promise<void> {
     const bt = (navigator as any).bluetooth
-    if (!bt) throw new Error('WebBluetooth is not supported in this browser. Start the local BLE bridge instead.')
+    if (!bt) throw new Error('Bluetooth is not available in this browser. Use the KwestPay app or the local BLE bridge.')
 
-    const device = await bt.requestDevice({
-      filters: [{ name }],
-      optionalServices: [SERVICE, RECS, CMD, STAT, GRID],
-    })
+    let device: any = null
+    try {
+      device = await bt.requestDevice({
+        filters: [{ namePrefix: name.split('-').slice(0, 1).join('-') }],
+        optionalServices: [SERVICE, RECS, CMD, STAT, GRID],
+      })
+    } catch {
+      device = await bt.requestDevice({
+        filters: [{ name }],
+        optionalServices: [SERVICE, RECS, CMD, STAT, GRID],
+      })
+    }
 
     this.device = device
     this.server = await device.gatt.connect()
@@ -147,29 +244,39 @@ export class BLEManager {
       const ch = e?.target as BTChar | undefined
       const dv = ch?.value
       if (!dv) return
-      try {
-        const raw = new TextDecoder().decode(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength))
-        const readerStatus = JSON.parse(raw) as ReaderStatus
-        this.emitStatus(readerStatus)
-      } catch { /* ignore malformed frames */ }
+      this.handleStatusText(decode(dv))
     })
-
+    if (this.recsChar) {
+      this.recsChar.addEventListener('characteristicvaluechanged', (e: any) => {
+        const ch = e?.target as BTChar | undefined
+        const dv = ch?.value
+        if (!dv) return
+        this.handleRecordsText(decode(dv))
+      })
+      try { await this.recsChar.startNotifications() } catch {}
+    }
     await this.statChar.startNotifications()
+
     this.mode = 'webbluetooth'
     this.connectedFlag = true
     this.emitStatus({
-      terminal: name,
-      pending: 0,
-      grid: 0,
-      online: true,
-      tx: 0,
-      esc: 0,
-      esc_code: '',
-      esc_uid: '',
+      terminal: name, pending: 0, grid: 0, online: true, tx: 0,
+      esc: 0, esc_code: '', esc_uid: '',
     })
   }
 
+  // -------------------------------------------------------------------------
   async disconnect(): Promise<void> {
+    if (this.mode === 'native') {
+      try {
+        const { BleClient } = await import('@capacitor-community/bluetooth-le')
+        if (this.nativeDeviceId) await BleClient.disconnect(this.nativeDeviceId)
+      } catch {}
+      this.mode = null
+      this.connectedFlag = false
+      return
+    }
+
     if (this.mode === 'bridge') {
       try { await fetch(`${BRIDGE_URL}/disconnect`, { method: 'POST' }) } catch {}
       try { this.ws?.close() } catch {}
@@ -192,11 +299,20 @@ export class BLEManager {
   }
 
   async sendCommand(cmd: Record<string, unknown>): Promise<void> {
+    const json = JSON.stringify(cmd)
+
+    if (this.mode === 'native') {
+      const { BleClient } = await import('@capacitor-community/bluetooth-le')
+      if (!this.nativeDeviceId) throw new Error('not connected')
+      await BleClient.write(this.nativeDeviceId, SERVICE, CMD, encode(json))
+      return
+    }
+
     if (this.mode === 'bridge') {
       const res = await fetch(`${BRIDGE_URL}/command`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(cmd),
+        body: json,
       })
       const body = await res.json().catch(() => ({} as any))
       if (!res.ok || body?.ok === false) throw new Error(body?.error || 'Bridge command failed')
@@ -204,8 +320,7 @@ export class BLEManager {
     }
 
     if (!this.cmdChar) throw new Error('not connected')
-    const bytes = new TextEncoder().encode(JSON.stringify(cmd))
-    await this.cmdChar.writeValue(bytes)
+    await this.cmdChar.writeValue(new TextEncoder().encode(json))
   }
 
   onStatus(h: (s: ReaderStatus) => void): () => void {
@@ -218,7 +333,18 @@ export class BLEManager {
     return () => { this.tapHandlers = this.tapHandlers.filter((x) => x !== h) }
   }
 
+  onRecords(h: (r: unknown) => void): () => void {
+    this.recordHandlers.push(h)
+    return () => { this.recordHandlers = this.recordHandlers.filter((x) => x !== h) }
+  }
+
   async readGrid(): Promise<unknown> {
+    if (this.mode === 'native') {
+      const { BleClient } = await import('@capacitor-community/bluetooth-le')
+      if (!this.nativeDeviceId) throw new Error('not connected')
+      const text = decode(await BleClient.read(this.nativeDeviceId, SERVICE, GRID))
+      return text ? JSON.parse(text) : { ver: 0, items: [] }
+    }
     if (this.mode === 'bridge') {
       const res = await fetch(`${BRIDGE_URL}/grid`)
       const body = await res.json().catch(() => ({} as any))
@@ -226,12 +352,17 @@ export class BLEManager {
       return body?.grid ?? body
     }
     if (!this.gridChar) throw new Error('not connected')
-    const dv = await this.gridChar.readValue()
-    const json = new TextDecoder().decode(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength))
+    const json = decode(await this.gridChar.readValue())
     return json ? JSON.parse(json) : { ver: 0, items: [] }
   }
 
   async readRecs(): Promise<unknown> {
+    if (this.mode === 'native') {
+      const { BleClient } = await import('@capacitor-community/bluetooth-le')
+      if (!this.nativeDeviceId) throw new Error('not connected')
+      const text = decode(await BleClient.read(this.nativeDeviceId, SERVICE, RECS))
+      return text ? JSON.parse(text) : []
+    }
     if (this.mode === 'bridge') {
       const res = await fetch(`${BRIDGE_URL}/records`)
       const body = await res.json().catch(() => ({} as any))
@@ -239,8 +370,7 @@ export class BLEManager {
       return body?.records ?? body
     }
     if (!this.recsChar) throw new Error('not connected')
-    const dv = await this.recsChar.readValue()
-    const json = new TextDecoder().decode(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength))
+    const json = decode(await this.recsChar.readValue())
     return json ? JSON.parse(json) : []
   }
 }

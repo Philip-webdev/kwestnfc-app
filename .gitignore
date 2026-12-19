@@ -31,3 +31,6 @@ __pycache__/
 *.tsbuildinfo
 .DS_Store
 Thumbs.db
+
+# capacitor android project is regenerated via npx cap add android
+android/

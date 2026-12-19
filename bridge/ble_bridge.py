@@ -51,6 +51,9 @@ class Bridge:
         self.connected_name: str | None = None
         self.ws_clients: set[web.WebSocketResponse] = set()
         self.lock = asyncio.Lock()
+        # the reader re-notifies its newest record until it is acked - don't
+        # rebroadcast an unchanged payload
+        self.last_recs: str | None = None
 
     @property
     def connected(self) -> bool:
@@ -75,12 +78,17 @@ class Bridge:
         try:
             payload = json.loads(data.decode("utf-8", errors="ignore"))
         except Exception:
+            log.info("notify (unparsed) %d bytes: %r", len(data), bytes(data[:40]))
             return
+        log.info("notify: %s", str(payload)[:120])
         if isinstance(payload, dict):
             self.status = payload
             asyncio.create_task(self.broadcast({"type": "status", "data": payload}))
         elif isinstance(payload, list):
-            asyncio.create_task(self.broadcast({"type": "records", "data": payload}))
+            sig = json.dumps(payload, sort_keys=True)
+            if sig != self.last_recs:
+                self.last_recs = sig
+                asyncio.create_task(self.broadcast({"type": "records", "data": payload}))
 
     async def connect(self, name: str | None = None) -> dict[str, Any]:
         async with self.lock:
@@ -90,29 +98,20 @@ class Bridge:
             target_name = (name or "").strip() or None
             log.info("Scanning for reader... (name=%s)", target_name or NAME_PREFIX + "*")
             device = None
+            service = SERVICE.lower()
 
-            # Prefer service filter; fall back to name prefix scan.
-            try:
-                devices = await BleakScanner.discover(timeout=8.0, service_uuids=[SERVICE])
-            except Exception:
-                devices = await BleakScanner.discover(timeout=8.0)
-
-            for d in devices:
-                dname = d.name or ""
+            # Windows often reports the BLE name as None, so match on the
+            # advertised service UUID as well as the name.
+            found = await BleakScanner.discover(timeout=8.0, return_adv=True)
+            for addr, (d, adv) in found.items():
+                dname = (d.name or adv.local_name or "") if adv else (d.name or "")
+                uuids = [u.lower() for u in (adv.service_uuids or [])] if adv else []
                 if target_name and dname == target_name:
                     device = d
                     break
-                if not target_name and dname.lower().startswith(NAME_PREFIX):
+                if service in uuids or (not target_name and dname.lower().startswith(NAME_PREFIX)):
                     device = d
                     break
-
-            # Last chance: scan without service filter if none matched.
-            if device is None and target_name:
-                devices = await BleakScanner.discover(timeout=8.0)
-                for d in devices:
-                    if (d.name or "") == target_name:
-                        device = d
-                        break
 
             if device is None:
                 raise RuntimeError("Reader not found. Make sure the reader is on and nearby.")

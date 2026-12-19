@@ -167,6 +167,37 @@ export function createRoutes(): Router {
     return res.json({ records: await store.listTxs() })
   })
 
+  // Ingest tap records received from the reader over BLE. The app posts them
+  // here as soon as they are persisted locally, then acks the reader.
+  router.post('/api/reader/records', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:view') && !hasPermission(user.role, 'report:view')) {
+      return res.status(403).json({ ok: false, error: 'forbidden' })
+    }
+    const items = Array.isArray(req.body?.records) ? req.body.records : []
+    let saved = 0
+    for (const r of items) {
+      try {
+        const out = await store.recordTx({
+          uid: String(r?.uid ?? ''),
+          type: String(r?.dom ?? r?.type ?? 'tap'),
+          points: Number(r?.pts ?? r?.points ?? 0),
+          balance: Number(r?.balance ?? r?.sq ?? 0),
+          seq: Number(r?.seq ?? 0),
+          terminal: process.env.KWN_TERMINAL_ID || 'kwestnfc-READER',
+          ts: Number(r?.ts ?? 0) || Math.floor(Date.now() / 1000),
+        })
+        if (out) saved++
+      } catch {
+        // skip malformed record, keep the batch going
+      }
+    }
+    return res.json({ ok: true, saved })
+  })
+
   router.post('/api/reader/command', (req, res) => {
     const auth = req.headers.authorization ?? ''
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''

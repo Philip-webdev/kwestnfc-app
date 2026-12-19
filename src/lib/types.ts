@@ -33,6 +33,10 @@ export interface ReaderStatus {
   esc: number
   esc_code: string
   esc_uid: string
+  /* last tap outcome (monotonic counter + result) */
+  tap_n?: number
+  last?: string
+  last_uid?: string
 }
 
 /* ---------- Queue record (read from the recs characteristic) ------------- */

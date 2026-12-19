@@ -99,6 +99,29 @@ export const store = {
     return [t]
   },
 
+  // Persist one tap record coming from the reader. Deduplicated by
+  // (uid, seq) so a record replayed by the app is stored once.
+  async recordTx(input: {
+    uid: string; type: string; points: number; balance: number;
+    seq: number; terminal: string; ts: number;
+  }): Promise<TxRecord | null> {
+    const existing = await (prisma as any).tx.findFirst({
+      where: { uid: input.uid, seq: input.seq },
+    })
+    if (existing) return null
+    const row = await (prisma as any).tx.create({ data: input })
+    return {
+      id: String(row.id),
+      uid: String(row.uid),
+      type: String(row.type) as TxRecord['type'],
+      points: Number(row.points),
+      balance: Number(row.balance),
+      seq: Number(row.seq),
+      terminal: String(row.terminal),
+      ts: Number(row.ts),
+    }
+  },
+
   async listTxs(): Promise<ReaderRecord[]> {
     const rows = await (prisma as any).tx.findMany({ orderBy: { ts: 'desc' }, take: 200 })
     return rows.map((r: any) => ({

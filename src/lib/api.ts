@@ -59,7 +59,7 @@ async function rawFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 // The *init* parameter may contain extra properties (e.g. offlineTag) – we accept
  // any init and pull what we need.
 
-import { storePending, getAllPending, clearAllPending, setOnline, getStatus } from './idb'
+import { storePending, getAllPending, clearAllPending, setOnline, getStatus, listReaderRecords, deleteReaderRecords } from './idb'
 
 // stringify a body value (object → JSON string, string → as‑is)
 function stringifyBody(body: any): string | undefined {
@@ -199,6 +199,24 @@ export async function syncNow(): Promise<number> {
   await doAutoSync(true)
   const left = await getAllPending()
   return left.length
+}
+
+// Push reader tap records (persisted in IndexedDB) to the backend. Only when
+// the backend confirms are the records deleted locally – the caller may then
+// ack their seqs to the reader so its flash queue can be purged. Throws when
+// the backend is unreachable; records stay stored.
+export async function flushReaderRecords(): Promise<{ synced: number; seqs: number[] }> {
+  const stored = await listReaderRecords()
+  if (!stored.length) return { synced: 0, seqs: [] }
+  const res = await rawFetch<{ ok: boolean; saved: number }>('/api/reader/records', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ records: stored.map((s) => s.rec) }),
+  })
+  if (!res?.ok) return { synced: 0, seqs: [] }
+  await deleteReaderRecords(stored.map((s) => s.key))
+  const seqs = stored.map((s) => Number(s.rec.seq ?? 0)).filter((n) => n > 0)
+  return { synced: stored.length, seqs }
 }
 
 // ---------------------------------------------------------------------------

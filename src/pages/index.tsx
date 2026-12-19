@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ble } from '../lib/ble'
-import { api, apiWrite, ApiError, startAutoSync, stopAutoSync, syncNow } from '../lib/api'
+import { api, apiWrite, ApiError, flushReaderRecords, startAutoSync, stopAutoSync, syncNow } from '../lib/api'
+import { listReaderRecords, saveReaderRecord, listTapEvents, saveTapEvent } from '../lib/idb'
 import { can, currentUser, isAdmin, isUser, isVendor, loginAs, logout as authLogout } from '../lib/auth'
 import type { CardRecord, ReaderStatus, Role, SessionUser } from '../lib/types'
 
@@ -88,7 +89,10 @@ export default function HomePage() {
   const [debitPrice, setDebitPrice] = useState('200')
   const [freezeUid, setFreezeUid] = useState('')
   const [linkInput, setLinkInput] = useState('')
+  const [wifiSsid, setWifiSsid] = useState('')
+  const [wifiPass, setWifiPass] = useState('')
 
+  const lastTapN = useRef(0)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const showToast = useCallback((msg: string) => {
     if (toastTimer.current) clearTimeout(toastTimer.current)
@@ -107,7 +111,13 @@ export default function HomePage() {
       const nextCards = Array.isArray((cardsRes as any)?.cards) ? (cardsRes as any).cards : Array.isArray(cardsRes) ? (cardsRes as any) : []
       const nextRecords = Array.isArray((recordsRes as any)?.records) ? (recordsRes as any).records : Array.isArray(recordsRes) ? (recordsRes as any) : []
       setCards(nextCards)
-      setRecords(nextRecords)
+      // Keep locally received BLE records: the backend may be offline or empty,
+      // and a refresh must not wipe what the reader just reported.
+      setRecords((prev) => {
+        // keep everything sourced from the reader (BLE records and tap events)
+        const local = prev.filter((r) => /^(ble-|tap-)/.test(String(r.id ?? '')))
+        return [...local, ...nextRecords].slice(0, 300)
+      })
       if (statusRes) setReader(statusRes as ReaderStatus)
       // If a card is linked, also fetch its latest balance directly (works for user role).
       const linked = typeof window !== 'undefined' ? localStorage.getItem(`kwn_card_${(currentUser()?.uid ?? '')}`) || linkedCardUid : linkedCardUid
@@ -136,16 +146,95 @@ export default function HomePage() {
     void refresh()
   }, [refresh])
 
-  useEffect(() => {
-    const off = ble.onStatus((s) => { setReader(s); setBleStatus('connected') })
-    return off
+  const toDisplayRecord = (r: any) => ({
+    id: `ble-${r?.uid ?? 'u'}-${r?.seq ?? 0}`,
+    seq: r?.seq,
+    uid: r?.uid,
+    pts: r?.pts,
+    points: r?.pts,
+    dom: r?.dom,
+    type: r?.dom,
+    ts: (r?.ts ?? 0) * 1000 || Date.now(),
+  })
+
+  // Push persisted records to the backend, then ack the reader so it can
+  // purge its flash queue. Safe when the backend is offline: records stay in
+  // IndexedDB and are retried later.
+  const flushRecords = useCallback(async () => {
+    try {
+      const { synced, seqs } = await flushReaderRecords()
+      if (synced > 0 && ble.isConnected && seqs.length) {
+        try { await ble.sendCommand({ op: 'ack', seq: seqs }) } catch { /* reader gone – retry next time */ }
+      }
+      return synced
+    } catch {
+      return 0
+    }
   }, [])
 
   useEffect(() => {
+    const off = ble.onStatus((s) => {
+      setReader(s); setBleStatus('connected')
+      // append every tap outcome (OK, INSUFFICIENT, ...) to the activity table
+      const n = Number(s.tap_n ?? 0)
+      if (n > lastTapN.current) {
+        lastTapN.current = n
+        const result = String(s.last ?? 'tap')
+        const uid = String(s.last_uid ?? '')
+        const ts = Date.now()
+        void saveTapEvent({ n, uid, result, ts }).catch(() => {})
+        setRecords((prev) => {
+          // a reload resets the in-memory counter while IndexedDB already has
+          // this tap – never insert the same id twice
+          if (prev.some((p) => p.id === `tap-${n}`)) return prev
+          return [{
+            id: `tap-${n}`, seq: n, uid, dom: result, type: result, points: 0, ts,
+          }, ...prev].slice(0, 300)
+        })
+      }
+    })
+    const offRec = ble.onRecords((r: any) => {
+      console.warn('[app] record', JSON.stringify(r))
+      setNotice(`Record received: ${r?.dom ?? 'tap'} ${r?.pts ?? ''} pts (seq ${r?.seq ?? '?'})`)
+      // Persist first – IndexedDB survives reloads and backend outages.
+      void saveReaderRecord(r)
+        .then(() => flushRecords())
+        .catch(() => {})
+      setRecords((prev) => {
+        const rec = toDisplayRecord(r)
+        // the reader re-notifies the newest record until it is acked
+        if (prev.some((p) => p.id === rec.id)) return prev
+        return [rec, ...prev].slice(0, 300)
+      })
+    })
+    // Restore records saved in earlier sessions.
+    void listReaderRecords().then((rows) => {
+      if (!rows.length) return
+      setRecords((prev) => {
+        const known = new Set(prev.map((p) => p.id))
+        const restored = rows.filter((r) => !known.has(`ble-${r.rec.uid ?? 'u'}-${r.rec.seq ?? 0}`)).map((r) => toDisplayRecord(r.rec))
+        return [...restored, ...prev].slice(0, 300)
+      })
+    }).catch(() => {})
+    // Restore tap events (one row per tap) from earlier sessions.
+    void listTapEvents().then((evs) => {
+      if (!evs.length) return
+      setRecords((prev) => {
+        const known = new Set(prev.map((p) => p.id))
+        const restored = evs
+          .filter((e) => !known.has(`tap-${e.n}`))
+          .map((e) => ({ id: `tap-${e.n}`, seq: e.n, uid: e.uid, dom: e.result, type: e.result, points: 0, ts: e.ts }))
+        return [...prev, ...restored].sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0)).slice(0, 300)
+      })
+    }).catch(() => {})
+    return () => { off(); offRec() }
+  }, [flushRecords])
+
+  useEffect(() => {
     if (!user) return
-    const t = window.setInterval(() => { void refresh() }, 15000)
+    const t = window.setInterval(() => { void refresh(); void flushRecords() }, 15000)
     return () => window.clearInterval(t)
-  }, [user, refresh])
+  }, [user, refresh, flushRecords])
 
   // online/offline detection for the badge
   useEffect(() => {
@@ -281,21 +370,31 @@ export default function HomePage() {
     setBusy(true); setError(null); setNotice(null)
     const price = parseInt(debitPrice, 10) || 200
     const item = debitItem || 'trip'
+    const uid = debitUid.trim()
 
-    // ----> offline‑first write (cached locally, synced later) <----
-    const { ok } = await apiWrite('/api/cards/debit', {
-      method: 'POST',
-      body: { uid: debitUid.trim(), price, item },
-    } as any)
-
-    if (ok) {
-      showToast('Charge cached locally – will sync when online')
-    } else {
-      showToast('Could not cache charge – network may be down')
+    try {
+      if (ble.isConnected) {
+        // Lock the price on the reader: the card is charged once, on tap,
+        // and the tap record flows back over BLE. No separate backend debit
+        // (that would double-charge).
+        await ble.sendCommand({ op: 'select', item, points: price })
+        setNotice(`Price set (${item}, ${price} pts). Tap card to charge.`)
+      } else if (uid) {
+        // No reader: queue the debit for the backend (offline-first).
+        const { ok } = await apiWrite('/api/cards/debit', {
+          method: 'POST',
+          body: { uid, price, item },
+        } as any)
+        setNotice(ok ? `Charged ${price} pts.` : 'Queued offline – will sync when online.')
+      } else {
+        throw new Error('Connect reader or enter a card UID.')
+      }
+      setModal(null); await refresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Charge failed')
+    } finally {
+      setBusy(false)
     }
-
-    setModal(null); await refresh()
-    setBusy(false)
   }
 
   const doCredit = async () => {
@@ -352,6 +451,19 @@ export default function HomePage() {
       void refresh()
     } catch {
       showToast('Sync failed – check your connection')
+    }
+  }
+
+  const doSetWifi = async () => {
+    const ssid = wifiSsid.trim()
+    if (!ssid) { setError('Enter the Wi-Fi network name.'); return }
+    if (!ble.isConnected) { setError('Connect the reader first.'); return }
+    try {
+      await ble.sendCommand({ op: 'wifi', ssid, pass: wifiPass })
+      setWifiSsid(''); setWifiPass('')
+      showToast('Wi-Fi saved - replug the reader to apply')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not set Wi-Fi')
     }
   }
 
@@ -743,6 +855,24 @@ export default function HomePage() {
                   {(admin || vendor) && <button className="btn btn--ghost" onClick={clearEsc}>Clear alert</button>}
                 </div>
                 <p className="small muted">Uses local BLE bridge when running (recommended). Falls back to Web Bluetooth in supported browsers.</p>
+                {(admin || vendor) && (
+                  <>
+                    <div className="divider" />
+                    <div className="section-heading" style={{ marginBottom: 0 }}>
+                      <h2 style={{ fontSize: 15 }}>Wi-Fi for the reader</h2>
+                      <p>The reader joins this network to sync. Applies after a replug.</p>
+                    </div>
+                    <label className="field">
+                      <span className="label">Network name (SSID)</span>
+                      <input className="input" value={wifiSsid} onChange={(e) => setWifiSsid(e.target.value)} placeholder="e.g. CampusWiFi" />
+                    </label>
+                    <label className="field">
+                      <span className="label">Password</span>
+                      <input className="input" type="password" value={wifiPass} onChange={(e) => setWifiPass(e.target.value)} placeholder="Leave empty for open networks" />
+                    </label>
+                    <button className="btn btn--primary" onClick={doSetWifi}>Save Wi-Fi</button>
+                  </>
+                )}
               </div>
             </div>
           </div>

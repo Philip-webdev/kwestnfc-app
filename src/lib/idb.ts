@@ -1,11 +1,14 @@
 /* Minimal IndexedDB wrapper using the 'idb' library.
-   Keeps a small local store for pending API writes so the app can keep working
-   when the network is down, then sync them when the connection returns.
+   Stores:
+   - pending: offline API writes (debit/credit/block) awaiting sync
+   - status:  last online flag / sync timestamp
+   - records: tap records received from the reader over BLE, kept until the
+              backend has accepted them (then acked to the reader)
    All functions are async and return Promises. Browser-only. */
 import {openDB} from 'idb'
 
 const DB_NAME = 'kwestpay-db'
-const DB_VERSION = 2 // v2: creates the object stores (v1 was created without them)
+const DB_VERSION = 4 // v4: adds the tap-event store
 let dbPromise: Promise<any> | null = null
 
 export async function _ensureDb(): Promise<any> {
@@ -15,13 +18,17 @@ export async function _ensureDb(): Promise<any> {
       upgrade(db) {
         if (!db.objectStoreNames.contains('pending')) db.createObjectStore('pending')
         if (!db.objectStoreNames.contains('status')) db.createObjectStore('status')
+        if (!db.objectStoreNames.contains('records')) db.createObjectStore('records')
+        if (!db.objectStoreNames.contains('events')) db.createObjectStore('events')
       },
     })
   }
   return dbPromise
 }
 
-// store a pending API write (debit/credit/block etc.)
+// ---------------------------------------------------------------------------
+// pending writes (debit/credit/block)
+
 export async function storePending(op: string, uid: string, payload: any): Promise<string> {
   const db = await _ensureDb()
   const tx = db.transaction('pending', 'readwrite')
@@ -32,7 +39,6 @@ export async function storePending(op: string, uid: string, payload: any): Promi
   return key
 }
 
-// get all pending records (used by auto‑sync)
 export async function getAllPending(): Promise<Array<{ key: string; record: { op: string; uid: string; payload: any; ts: number } }>> {
   const db = await _ensureDb()
   const tx = db.transaction('pending', 'readonly')
@@ -47,7 +53,6 @@ export async function getAllPending(): Promise<Array<{ key: string; record: { op
   return out
 }
 
-// clear all pending records
 export async function clearAllPending(): Promise<void> {
   const db = await _ensureDb()
   const tx = db.transaction('pending', 'readwrite')
@@ -55,7 +60,9 @@ export async function clearAllPending(): Promise<void> {
   await tx.done
 }
 
-// set the online flag and last‑sync timestamp (used by auto‑sync)
+// ---------------------------------------------------------------------------
+// status
+
 export async function setOnline(online: boolean, lastSync?: number): Promise<void> {
   const db = await _ensureDb()
   const tx = db.transaction('status', 'readwrite')
@@ -63,7 +70,6 @@ export async function setOnline(online: boolean, lastSync?: number): Promise<voi
   await tx.done
 }
 
-// get the online flag and last‑sync timestamp
 export async function getStatus(): Promise<{ online: boolean; lastSync: number }> {
   const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : false
   const db = await _ensureDb()
@@ -71,4 +77,75 @@ export async function getStatus(): Promise<{ online: boolean; lastSync: number }
   const r = await tx.objectStore('status').get('state')
   await tx.done
   return r ? { online: r.online, lastSync: r.lastSync } : { online: isOnline, lastSync: Date.now() }
+}
+
+// ---------------------------------------------------------------------------
+// reader records (tap data) – kept until the backend accepts them
+
+export type StoredReaderRecord = {
+  seq?: number
+  uid?: string
+  pts?: number
+  sq?: number
+  dom?: string
+  ts?: number
+}
+
+export async function saveReaderRecord(rec: StoredReaderRecord): Promise<string> {
+  const db = await _ensureDb()
+  const tx = db.transaction('records', 'readwrite')
+  const key = `${rec.uid ?? 'u'}-${rec.seq ?? 0}`
+  await tx.objectStore('records').put(rec, key)
+  await tx.done
+  return key
+}
+
+export async function listReaderRecords(): Promise<Array<{ key: string; rec: StoredReaderRecord }>> {
+  const db = await _ensureDb()
+  const tx = db.transaction('records', 'readonly')
+  const store = tx.objectStore('records')
+  const keys = await store.getAllKeys()
+  const out: Array<{ key: string; rec: StoredReaderRecord }> = []
+  for (const key of keys) {
+    const rec = await store.get(key)
+    if (rec) out.push({ key: String(key), rec })
+  }
+  await tx.done
+  return out
+}
+
+export async function deleteReaderRecords(keys: string[]): Promise<void> {
+  if (!keys.length) return
+  const db = await _ensureDb()
+  const tx = db.transaction('records', 'readwrite')
+  const store = tx.objectStore('records')
+  for (const k of keys) await store.delete(k)
+  await tx.done
+}
+
+// ---------------------------------------------------------------------------
+// tap events – one per tap outcome (OK, INSUFFICIENT, ...), kept locally so
+// the activity table is a persistent list, not just the latest entry
+
+export type StoredTapEvent = { n: number; uid: string; result: string; ts: number }
+
+export async function saveTapEvent(ev: StoredTapEvent): Promise<void> {
+  const db = await _ensureDb()
+  const tx = db.transaction('events', 'readwrite')
+  await tx.objectStore('events').put(ev, `tap-${ev.n}`)
+  await tx.done
+}
+
+export async function listTapEvents(): Promise<StoredTapEvent[]> {
+  const db = await _ensureDb()
+  const tx = db.transaction('events', 'readonly')
+  const store = tx.objectStore('events')
+  const keys = await store.getAllKeys()
+  const out: StoredTapEvent[] = []
+  for (const key of keys) {
+    const ev = await store.get(key)
+    if (ev) out.push(ev)
+  }
+  await tx.done
+  return out.sort((a, b) => b.n - a.n)
 }
