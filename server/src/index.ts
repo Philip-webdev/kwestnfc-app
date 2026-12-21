@@ -1,7 +1,9 @@
 import { Router } from 'express'
+import { randomBytes, scryptSync, timingSafeEqual } from 'crypto'
 import { signToken, verifyToken, hasPermission, Role, User } from './rbac'
 import { store } from './store'
 import { readerSync } from './reader'
+import { prisma } from './db'
 
 const JWT_SECRET = process.env.KWN_JWT_SECRET || 'kwestnfc-dev-secret-change-me'
 
@@ -9,23 +11,87 @@ const JWT_SECRET = process.env.KWN_JWT_SECRET || 'kwestnfc-dev-secret-change-me'
 // (For multi-instance production, persist this in the DB instead.)
 const appliedLocalIds = new Set<string>()
 
-const users: User[] = [
-  { uid: 'admin-1', name: 'Kwest Admin', role: 'admin', token: 'admin', expiresAt: Date.now() + 8 * 60 * 60 * 1000 },
-  { uid: 'driver-1', name: 'Fleet Driver', role: 'driver', token: 'driver', expiresAt: Date.now() + 8 * 60 * 60 * 1000 },
-  { uid: 'student-1', name: 'Student', role: 'student', token: 'student', expiresAt: Date.now() + 8 * 60 * 60 * 1000 },
-]
+const SESSION_MS = 8 * 60 * 60 * 1000
+
+// ---- password helpers (scrypt, no extra dependencies) ---------------------
+function hashPassword(pw: string): string {
+  const salt = randomBytes(16).toString('hex')
+  const hash = scryptSync(pw, salt, 32).toString('hex')
+  return `${salt}:${hash}`
+}
+
+function verifyPassword(pw: string, stored: string | null | undefined): boolean {
+  if (!stored || !stored.includes(':')) return false
+  const [salt, hash] = stored.split(':')
+  const test = scryptSync(pw, salt, 32)
+  const expected = Buffer.from(hash, 'hex')
+  return expected.length === test.length && timingSafeEqual(expected, test)
+}
+
+function sessionToken(u: { id: string; name: string; role: string }): string {
+  const user: User = {
+    uid: u.id, name: u.name, role: u.role as Role, token: '',
+    expiresAt: Date.now() + SESSION_MS,
+  }
+  return signToken(user, JWT_SECRET)
+}
+
+// First admin is seeded from env (or a dev default) when no admin exists.
+async function ensureAdmin(): Promise<void> {
+  const existing = await (prisma as any).user.findFirst({ where: { role: 'admin' } })
+  if (existing) return
+  const email = (process.env.KWN_ADMIN_EMAIL || 'admin@kwestpay.local').toLowerCase()
+  const pass = process.env.KWN_ADMIN_PASS || 'admin1234'
+  await (prisma as any).user.create({
+    data: { email, name: 'Kwest Admin', role: 'admin', passwordHash: hashPassword(pass) },
+  })
+  // eslint-disable-next-line no-console
+  console.log(`[auth] seeded admin ${email}`)
+}
 
 export function createRoutes(): Router {
   const router = Router()
 
-  router.post('/api/auth/login', (req, res) => {
-    const { role, name } = req.body ?? {}
-    const allowed: Role[] = ['admin', 'vendor', 'user', 'driver', 'student', 'guest']
-    const r = (allowed.includes(role as Role) ? role : 'user') as Role
-    const safeName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : r
-    const u: User = { uid: `${r}-1`, name: safeName, role: r, token: '', expiresAt: Date.now() + 8 * 60 * 60 * 1000 }
-    const token = signToken(u, JWT_SECRET)
-    res.json({ token, user: { ...u, token } })
+  router.post('/api/auth/login', async (req, res) => {
+    const { email, password } = req.body ?? {}
+    if (!email || !password) return res.status(400).json({ ok: false, error: 'bad_request' })
+    try {
+      await ensureAdmin()
+      const u = await (prisma as any).user.findUnique({ where: { email: String(email).toLowerCase().trim() } })
+      if (!u || !verifyPassword(String(password), u.passwordHash)) {
+        return res.status(401).json({ ok: false, error: 'invalid_credentials' })
+      }
+      const token = sessionToken(u)
+      return res.json({ token, user: { uid: u.id, name: u.name, role: u.role } })
+    } catch (e) {
+      return res.status(500).json({ ok: false, error: 'auth_failed' })
+    }
+  })
+
+  // Self-service registration for users and vendors (admins are seeded only).
+  router.post('/api/auth/register', async (req, res) => {
+    const { email, password, name, role } = req.body ?? {}
+    const r: Role = role === 'vendor' ? 'vendor' : 'user'
+    if (!email || !password || String(password).length < 6) {
+      return res.status(400).json({ ok: false, error: 'bad_request' })
+    }
+    try {
+      const clean = String(email).toLowerCase().trim()
+      const exists = await (prisma as any).user.findUnique({ where: { email: clean } })
+      if (exists) return res.status(409).json({ ok: false, error: 'exists' })
+      const u = await (prisma as any).user.create({
+        data: {
+          email: clean,
+          name: String(name || clean).slice(0, 120),
+          role: r,
+          passwordHash: hashPassword(String(password)),
+        },
+      })
+      const token = sessionToken(u)
+      return res.json({ token, user: { uid: u.id, name: u.name, role: u.role } })
+    } catch (e) {
+      return res.status(500).json({ ok: false, error: 'register_failed' })
+    }
   })
 
   router.post('/api/auth/logout', (req, res) => {

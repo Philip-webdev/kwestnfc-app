@@ -242,10 +242,19 @@ export const api = {
   // -----------------------------------------------------------------------
   session: () => rawFetch<SessionUser | null>('/api/session'),
 
-  login: async (role: Role, name: string) => {
+  login: async (email: string, password: string) => {
     const res = await rawFetch<{ token: string; user: SessionUser }>(
       '/api/auth/login',
-      { method: 'POST', body: JSON.stringify({ role, name }) }
+      { method: 'POST', body: JSON.stringify({ email, password }) }
+    )
+    if (res?.token) setApiToken(res.token)
+    return res
+  },
+
+  register: async (input: { name: string; email: string; password: string; role: 'user' | 'vendor' }) => {
+    const res = await rawFetch<{ token: string; user: SessionUser }>(
+      '/api/auth/register',
+      { method: 'POST', body: JSON.stringify(input) }
     )
     if (res?.token) setApiToken(res.token)
     return res

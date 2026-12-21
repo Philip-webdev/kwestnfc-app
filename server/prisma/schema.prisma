@@ -8,11 +8,12 @@ generator client {
 }
 
 model User {
-  id        String   @id @default(uuid()) @db.Uuid
-  email     String   @unique @db.VarChar(160)
-  name      String   @db.VarChar(160)
-  role      String   @default("guest")
-  createdAt DateTime @default(now()) @db.Timestamp(3)
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique @db.VarChar(160)
+  name         String   @db.VarChar(160)
+  role         String   @default("guest")
+  passwordHash String?  @db.VarChar(255)
+  createdAt    DateTime @default(now()) @db.Timestamp(3)
 }
 
 model Card {

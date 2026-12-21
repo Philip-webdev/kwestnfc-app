@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ble } from '../lib/ble'
 import { api, apiWrite, ApiError, flushReaderRecords, startAutoSync, stopAutoSync, syncNow } from '../lib/api'
 import { listReaderRecords, saveReaderRecord, listTapEvents, saveTapEvent } from '../lib/idb'
-import { can, currentUser, isAdmin, isUser, isVendor, loginAs, logout as authLogout } from '../lib/auth'
+import { can, currentUser, isAdmin, isUser, isVendor, logout as authLogout } from '../lib/auth'
 import type { CardRecord, ReaderStatus, Role, SessionUser } from '../lib/types'
 
 const ICONS: Record<string, string> = {
@@ -91,6 +91,11 @@ export default function HomePage() {
   const [linkInput, setLinkInput] = useState('')
   const [wifiSsid, setWifiSsid] = useState('')
   const [wifiPass, setWifiPass] = useState('')
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login')
+  const [authName, setAuthName] = useState('')
+  const [authEmail, setAuthEmail] = useState('')
+  const [authPassword, setAuthPassword] = useState('')
+  const [authRole, setAuthRole] = useState<'user' | 'vendor'>('user')
 
   const lastTapN = useRef(0)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -276,33 +281,46 @@ export default function HomePage() {
     showToast('Reader disconnected')
   }
 
-  const handleLogin = async (role: Role) => {
-    const name = role === 'admin' ? 'Admin' : role === 'vendor' ? 'Vendor' : 'User'
-    setError(null)
-    // Try backend login for a real token (functional when server is running); fall back to local session.
-    try {
-      const res = await api.login(role, name)
-      if (res?.user) {
-        const u = { ...res.user, role } as SessionUser
-        try { localStorage.setItem('kwestpay_session', JSON.stringify(u)) } catch {}
-        setUser(u)
-        try { setLinkedCardUid(localStorage.getItem(`kwn_card_${u.uid}`) || '') } catch {}
-        setNotice(null)
-        setActiveNav('home')
-        showToast(`Signed in as ${name}`)
-        void refresh()
-        return
-      }
-    } catch {
-      // backend offline - fall back to local session
-    }
-    const u = loginAs(role, name)
+  const applySession = (u: SessionUser, label: string) => {
+    try { localStorage.setItem('kwestpay_session', JSON.stringify(u)) } catch {}
     setUser(u)
     try { setLinkedCardUid(localStorage.getItem(`kwn_card_${u.uid}`) || '') } catch {}
     setNotice(null)
     setActiveNav('home')
-    showToast(`Signed in as ${name}`)
+    showToast(label)
     void refresh()
+  }
+
+  const handleLogin = async () => {
+    setError(null)
+    if (!authEmail.trim() || !authPassword) { setError('Enter your email and password.'); return }
+    try {
+      const res = await api.login(authEmail.trim(), authPassword)
+      if (res?.user) {
+        applySession(res.user as SessionUser, `Signed in as ${res.user.name}`)
+      }
+    } catch (e: any) {
+      setError(e?.message?.includes('401') ? 'Invalid email or password.' : 'Cannot sign in – check the connection or credentials.')
+    }
+  }
+
+  const handleRegister = async () => {
+    setError(null)
+    if (!authEmail.trim() || !authPassword) { setError('Enter an email and a password (6+ characters).'); return }
+    if (authPassword.length < 6) { setError('Password must be at least 6 characters.'); return }
+    try {
+      const res = await api.register({
+        name: authName.trim() || authEmail.trim(),
+        email: authEmail.trim(),
+        password: authPassword,
+        role: authRole,
+      })
+      if (res?.user) {
+        applySession(res.user as SessionUser, `Account created – welcome, ${res.user.name}`)
+      }
+    } catch (e: any) {
+      setError(e?.message?.includes('409') ? 'That email is already registered.' : 'Could not create the account – check the connection.')
+    }
   }
   const onLogout = async () => {
     try { await api.logout() } catch {}
@@ -487,10 +505,39 @@ export default function HomePage() {
             <div className="auth__sub">Sign in to continue.</div>
           </div>
           <div className="stack" style={{ gap: 12 }}>
-            <button className="btn btn--primary btn--block btn--lg" onClick={() => handleLogin('user')}>Continue as User</button>
-            <button className="btn btn--secondary btn--block btn--lg" onClick={() => handleLogin('vendor')}>Vendor sign in</button>
-            <button className="btn btn--ghost btn--block" onClick={() => handleLogin('admin')}>Admin</button>
+            {authMode === 'register' && (
+              <>
+                <label className="field">
+                  <span className="label">Full name</span>
+                  <input className="input" value={authName} onChange={(e) => setAuthName(e.target.value)} placeholder="Ada Okafor" />
+                </label>
+                <label className="field">
+                  <span className="label">Account type</span>
+                  <select className="input" value={authRole} onChange={(e) => setAuthRole(e.target.value as 'user' | 'vendor')}>
+                    <option value="user">User – pay with my card</option>
+                    <option value="vendor">Vendor – accept payments</option>
+                  </select>
+                </label>
+              </>
+            )}
+            <label className="field">
+              <span className="label">Email</span>
+              <input className="input" type="email" value={authEmail} onChange={(e) => setAuthEmail(e.target.value)} placeholder="you@example.com" />
+            </label>
+            <label className="field">
+              <span className="label">Password</span>
+              <input className="input" type="password" value={authPassword} onChange={(e) => setAuthPassword(e.target.value)} placeholder="••••••••" onKeyDown={(e) => { if (e.key === 'Enter') void (authMode === 'login' ? handleLogin() : handleRegister()) }} />
+            </label>
+            {authMode === 'login' ? (
+              <button className="btn btn--primary btn--block btn--lg" onClick={() => void handleLogin()}>Sign in</button>
+            ) : (
+              <button className="btn btn--primary btn--block btn--lg" onClick={() => void handleRegister()}>Create account</button>
+            )}
+            <button className="btn btn--ghost btn--block" onClick={() => { setError(null); setAuthMode(authMode === 'login' ? 'register' : 'login') }}>
+              {authMode === 'login' ? 'New here? Create an account' : 'Already have an account? Sign in'}
+            </button>
           </div>
+          {error && <div className="alert alert--err" style={{ marginTop: 12 }}><div>{error}</div></div>}
           <div className="alert alert--info" style={{ marginTop: 18 }}>
             <div><strong>Secure access.</strong> Your balance and card controls are available after sign in.</div>
           </div>
