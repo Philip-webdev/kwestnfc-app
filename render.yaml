@@ -26,7 +26,7 @@ services:
       - key: MQTT_URL
         value: wss://kwestnfc-hivemq-3j0u.onrender.com/mqtt
       - key: MQTT_TOPIC
-        value: kwestnfc/terminal
+        value: kwestnfc/#
       - key: KWN_TERMINAL_ID
         value: kwestnfc-READER-001
       - key: KWN_NET_ONLINE
