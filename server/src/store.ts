@@ -54,30 +54,20 @@ export const store = {
   },
 
   async debit(uid: string, price: number, item: string): Promise<TxRecord[]> {
-    const card = await prisma.card.findFirst({ where: { uid } })
-    if (!card) throw new Error('card_not_found')
-    if (card.status !== 'active') throw new Error('card_blocked')
-    const balance = card.points
-    const newBalance = balance - price
-    if (newBalance < 0) throw new Error('insufficient_balance')
-
-    const updated = await prisma.card.update({
-      where: { uid },
-      data: { points: newBalance, balance: newBalance, seq: 1, lastSeen: Date.now() },
+    // Atomic compare-and-set: the balance check and the decrement happen in
+    // one statement, so two concurrent charges can never both pass.
+    const res = await prisma.card.updateMany({
+      where: { uid, status: 'active', points: { gte: price } },
+      data: { points: { decrement: price }, balance: { decrement: price }, lastSeen: Date.now() },
     })
-    const tx: TxRecord = {
-      id: `tx-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
-      uid,
-      type: 'debit',
-      points: price,
-      balance: newBalance,
-      seq: 1,
-      terminal: TERMINAL,
-      ts: Date.now(),
+    if (res.count === 0) {
+      const card = await prisma.card.findFirst({ where: { uid } })
+      if (!card) throw new Error('card_not_found')
+      if (card.status !== 'active') throw new Error('card_blocked')
+      throw new Error('insufficient_balance')
     }
-    void updated
-    // persist tx via the model if a Tx delegate is available; the runtime
-    // model is defined in Prisma schema so this stays typed.
+    const card = await prisma.card.findFirst({ where: { uid } })
+    const newBalance = Number(card?.points ?? 0)
     const t = await (prisma as any).tx.create({
       data: { uid, type: 'debit', points: price, balance: newBalance, seq: 1, terminal: TERMINAL, ts: Date.now() },
     })
@@ -85,14 +75,13 @@ export const store = {
   },
 
   async credit(uid: string, points: number): Promise<TxRecord[]> {
-    const card = await prisma.card.findFirst({ where: { uid } })
-    if (!card) throw new Error('card_not_found')
-    const newBalance = card.points + points
-    const updated = await prisma.card.update({
+    const res = await prisma.card.updateMany({
       where: { uid },
-      data: { points: newBalance, balance: newBalance, seq: 1, lastSeen: Date.now() },
+      data: { points: { increment: points }, balance: { increment: points }, lastSeen: Date.now() },
     })
-    void updated
+    if (res.count === 0) throw new Error('card_not_found')
+    const card = await prisma.card.findFirst({ where: { uid } })
+    const newBalance = Number(card?.points ?? 0)
     const t = await (prisma as any).tx.create({
       data: { uid, type: 'credit', points, balance: newBalance, seq: 1, terminal: TERMINAL, ts: Date.now() },
     })

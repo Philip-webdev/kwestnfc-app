@@ -60,6 +60,20 @@ export async function clearAllPending(): Promise<void> {
   await tx.done
 }
 
+// Keep the local copy but flag it as delivered (local copies are never
+// deleted – they are the device's durable log).
+export async function markPendingSynced(keys: string[]): Promise<void> {
+  if (!keys.length) return
+  const db = await _ensureDb()
+  const tx = db.transaction('pending', 'readwrite')
+  const store = tx.objectStore('pending')
+  for (const k of keys) {
+    const rec = await store.get(k)
+    if (rec) await store.put({ ...rec, synced: true }, k)
+  }
+  await tx.done
+}
+
 // ---------------------------------------------------------------------------
 // status
 
@@ -96,23 +110,41 @@ export async function saveReaderRecord(rec: StoredReaderRecord): Promise<string>
   const db = await _ensureDb()
   const tx = db.transaction('records', 'readwrite')
   const key = `${rec.terminal ?? 't'}-${rec.uid ?? 'u'}-${rec.seq ?? 0}`
-  await tx.objectStore('records').put(rec, key)
+  await tx.objectStore('records').put({ rec, synced: false }, key)
   await tx.done
   return key
 }
 
-export async function listReaderRecords(): Promise<Array<{ key: string; rec: StoredReaderRecord }>> {
+export async function listReaderRecords(): Promise<Array<{ key: string; rec: StoredReaderRecord; synced: boolean }>> {
   const db = await _ensureDb()
   const tx = db.transaction('records', 'readonly')
   const store = tx.objectStore('records')
   const keys = await store.getAllKeys()
-  const out: Array<{ key: string; rec: StoredReaderRecord }> = []
+  const out: Array<{ key: string; rec: StoredReaderRecord; synced: boolean }> = []
   for (const key of keys) {
-    const rec = await store.get(key)
-    if (rec) out.push({ key: String(key), rec })
+    const v = await store.get(key)
+    if (!v) continue
+    // legacy values stored the record directly
+    const rec = v.rec ?? v
+    out.push({ key: String(key), rec, synced: !!v.synced })
   }
   await tx.done
   return out
+}
+
+// Mark records as delivered to the backend while keeping them locally.
+export async function markReaderRecordsSynced(keys: string[]): Promise<void> {
+  if (!keys.length) return
+  const db = await _ensureDb()
+  const tx = db.transaction('records', 'readwrite')
+  const store = tx.objectStore('records')
+  for (const k of keys) {
+    const v = await store.get(k)
+    if (!v) continue
+    const rec = v.rec ?? v
+    await store.put({ rec, synced: true }, k)
+  }
+  await tx.done
 }
 
 export async function deleteReaderRecords(keys: string[]): Promise<void> {

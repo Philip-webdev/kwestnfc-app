@@ -7,9 +7,8 @@ import { prisma } from './db'
 
 const JWT_SECRET = process.env.KWN_JWT_SECRET || 'kwestnfc-dev-secret-change-me'
 
-// Idempotency guard for offline sync: localIds already applied in this process.
-// (For multi-instance production, persist this in the DB instead.)
-const appliedLocalIds = new Set<string>()
+// Idempotency for offline sync is persisted in the SyncOp table (localId is
+// unique), so it survives restarts and multiple instances.
 
 const SESSION_MS = 8 * 60 * 60 * 1000
 
@@ -346,9 +345,13 @@ export function createRoutes(): Router {
       try {
         if (!uid) throw new Error('missing_uid')
         // idempotency: skip writes whose exact localId was already applied
-        if (localId && appliedLocalIds.has(localId)) {
-          processed.push({ localId, ok: true })
-          continue
+        // (persisted in Postgres, survives restarts and multiple instances)
+        if (localId) {
+          const done = await (prisma as any).syncOp.findUnique({ where: { localId } })
+          if (done) {
+            processed.push({ localId, ok: true })
+            continue
+          }
         }
         // dispatch on the original request path recorded as op/path
         const path = String(it?.path ?? it?.op ?? '')
@@ -367,7 +370,13 @@ export function createRoutes(): Router {
         } else {
           throw new Error('unknown_op')
         }
-        if (localId) appliedLocalIds.add(localId)
+        if (localId) {
+          try {
+            await (prisma as any).syncOp.create({ data: { localId } })
+          } catch {
+            // unique violation = a concurrent request already applied it
+          }
+        }
         processed.push({ localId, ok: true })
       } catch (e) {
         processed.push({ localId, ok: false, error: e instanceof Error ? e.message : 'failed' })

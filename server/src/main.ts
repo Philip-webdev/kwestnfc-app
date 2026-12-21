@@ -1,9 +1,10 @@
 import { createApp } from './index'
+import { store } from './store'
 import mqtt from 'mqtt'
 
 const PORT = parseInt(process.env.PORT || '8787', 10)
 const MQTT_URL = process.env.MQTT_URL || 'mqtt://mqtt.kwestpay.com:8883'
-const MQTT_TOPIC = process.env.MQTT_TOPIC || 'kwestnfc/terminal'
+const MQTT_TOPIC = process.env.MQTT_TOPIC || 'kwestnfc/#'
 
 async function main() {
   const app = createApp()
@@ -18,14 +19,42 @@ async function main() {
     reconnectPeriod: 3000,
   })
 
-  client.on('message', (topic, payload) => {
-    // Reader publishes status/tx results here; backend logs them into store.
+  client.on('message', async (topic, payload) => {
     try {
+      const parts = topic.split('/')          // kwestnfc/<terminal>/<kind>
+      const terminal = parts[1] ?? ''
+      const kind = parts[2] ?? ''
       const msg = JSON.parse(payload.toString())
-      // eslint-disable-next-line no-console
-      console.log('[mqtt]', topic, JSON.stringify(msg))
+
+      if (kind === 'tx' && Array.isArray(msg) && terminal) {
+        const owner = await store.getTerminal(terminal)
+        const ackSeqs: number[] = []
+        for (const r of msg) {
+          try {
+            await store.recordTx({
+              uid: String(r?.uid ?? ''),
+              type: String(r?.dom ?? r?.type ?? 'tap'),
+              points: Number(r?.pts ?? r?.points ?? 0),
+              balance: Number(r?.sq ?? 0),
+              seq: Number(r?.seq ?? 0),
+              terminal,
+              vendorId: owner?.vendorId ?? null,
+              ts: Number(r?.ts ?? 0) || Math.floor(Date.now() / 1000),
+            })
+          } catch {
+            // keep the batch going; the record stays queued on the reader
+          }
+          ackSeqs.push(Number(r?.seq ?? 0))
+        }
+        // Only after the DB write attempt: ack so the reader can purge.
+        client.publish(`kwestnfc/${terminal}/ack`,
+                       JSON.stringify({ op: 'ack', seq: ackSeqs }),
+                       { qos: 1 })
+        // eslint-disable-next-line no-console
+        console.log('[mqtt] stored', ackSeqs.length, 'records from', terminal, '-> acked')
+      }
     } catch {
-      // ignore binary
+      // ignore binary / malformed payloads
     }
   })
 

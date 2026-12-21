@@ -59,7 +59,7 @@ async function rawFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 // The *init* parameter may contain extra properties (e.g. offlineTag) – we accept
  // any init and pull what we need.
 
-import { storePending, getAllPending, clearAllPending, setOnline, getStatus, listReaderRecords, deleteReaderRecords } from './idb'
+import { storePending, getAllPending, markPendingSynced, setOnline, getStatus, listReaderRecords, markReaderRecordsSynced } from './idb'
 
 // stringify a body value (object → JSON string, string → as‑is)
 function stringifyBody(body: any): string | undefined {
@@ -120,8 +120,8 @@ async function doAutoSync(force = false): Promise<void> {
 
   syncInFlight = true
   try {
-    // fetch all pending rows from IndexedDB
-    const pending = await getAllPending()
+    // fetch all not-yet-delivered rows from IndexedDB
+    const pending = (await getAllPending()).filter((p) => !(p.record as any).synced)
     if (pending.length === 0) {
       // nothing to do – just update the "last sync" timestamp
       await setOnline(true, Date.now())
@@ -146,23 +146,11 @@ async function doAutoSync(force = false): Promise<void> {
       }
     )
 
-    // Remove from IndexedDB every record that the server said it processed ok
+    // Keep local copies: mark the delivered ones as synced, leave the rest
+    // for the next attempt (nothing is ever deleted from the local log).
     if (res?.processed?.length) {
-      const okIds = new Set(res.processed.filter((x) => x.ok).map((x) => x.localId))
-      // Keep the failed ones re‑in the store
-      for (const p of pending) {
-        if (!okIds.has(p.key)) {
-          // re‑store the failed one so the next sync attempt will try again
-          await storePending(p.record.op, p.record.uid, p.record.payload)
-        }
-      }
-      // clear the store and re‑add the remaining (failed) ones
-      await clearAllPending()
-      for (const p of pending) {
-        if (!okIds.has(p.key)) {
-          await storePending(p.record.op, p.record.uid, p.record.payload)
-        }
-      }
+      const okIds = res.processed.filter((x) => x.ok).map((x) => x.localId)
+      await markPendingSynced(okIds)
     }
 
     // update last‑sync timestamp
@@ -206,7 +194,7 @@ export async function syncNow(): Promise<number> {
 // ack their seqs to the reader so its flash queue can be purged. Throws when
 // the backend is unreachable; records stay stored.
 export async function flushReaderRecords(): Promise<{ synced: number; seqs: number[] }> {
-  const stored = await listReaderRecords()
+  const stored = (await listReaderRecords()).filter((s) => !s.synced)
   if (!stored.length) return { synced: 0, seqs: [] }
   const res = await rawFetch<{ ok: boolean; saved: number }>('/api/reader/records', {
     method: 'POST',
@@ -214,7 +202,8 @@ export async function flushReaderRecords(): Promise<{ synced: number; seqs: numb
     body: JSON.stringify({ records: stored.map((s) => s.rec) }),
   })
   if (!res?.ok) return { synced: 0, seqs: [] }
-  await deleteReaderRecords(stored.map((s) => s.key))
+  // Keep the local copy as the device's durable log – just flag it delivered.
+  await markReaderRecordsSynced(stored.map((s) => s.key))
   const seqs = stored.map((s) => Number(s.rec.seq ?? 0)).filter((n) => n > 0)
   return { synced: stored.length, seqs }
 }

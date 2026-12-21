@@ -55,6 +55,12 @@ model Grid {
   items Json
 }
 
+model SyncOp {
+  id        String   @id @default(uuid()) @db.Uuid
+  localId   String   @unique @db.VarChar(64)
+  appliedAt DateTime @default(now()) @db.Timestamp(3)
+}
+
 model Terminal {
   id         String   @id @default(uuid()) @db.Uuid
   terminalId String   @unique @db.VarChar(64)
