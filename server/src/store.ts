@@ -103,7 +103,7 @@ export const store = {
   // (uid, seq) so a record replayed by the app is stored once.
   async recordTx(input: {
     uid: string; type: string; points: number; balance: number;
-    seq: number; terminal: string; ts: number;
+    seq: number; terminal: string; vendorId?: string | null; ts: number;
   }): Promise<TxRecord | null> {
     const existing = await (prisma as any).tx.findFirst({
       where: { terminal: input.terminal, uid: input.uid, seq: input.seq },
@@ -122,8 +122,34 @@ export const store = {
     }
   },
 
-  async listTxs(): Promise<ReaderRecord[]> {
-    const rows = await (prisma as any).tx.findMany({ orderBy: { ts: 'desc' }, take: 200 })
+  // Terminal (reader) ownership: a reader belongs to the vendor who set it up.
+  async getTerminal(terminalId: string): Promise<{ terminalId: string; vendorId: string } | null> {
+    return (prisma as any).terminal.findUnique({ where: { terminalId } })
+  },
+
+  async claimTerminal(terminalId: string, vendorId: string): Promise<{ terminalId: string; vendorId: string }> {
+    return (prisma as any).terminal.create({ data: { terminalId, vendorId } })
+  },
+
+  // A user links their card to their account; the card keeps the owner id.
+  async claimCard(uid: string, userUid: string): Promise<CardRecord | null> {
+    const card = await prisma.card.findFirst({ where: { uid } })
+    if (!card) return null
+    if (card.userUid && card.userUid !== userUid) return null
+    const updated = await prisma.card.update({ where: { id: card.id }, data: { userUid } })
+    return toCard(updated)
+  },
+
+  async cardsForUser(userUid: string): Promise<CardRecord[]> {
+    const rows = await prisma.card.findMany({ where: { userUid } })
+    return rows.map(toCard)
+  },
+
+  async listTxs(filter?: { vendorId?: string; uids?: string[] }): Promise<ReaderRecord[]> {
+    const where: Record<string, unknown> = {}
+    if (filter?.vendorId) where.vendorId = filter.vendorId
+    if (filter?.uids) where.uid = { in: filter.uids }
+    const rows = await (prisma as any).tx.findMany({ where, orderBy: { ts: 'desc' }, take: 200 })
     return rows.map((r: any) => ({
       id: String(r.id),
       uid: String(r.uid),

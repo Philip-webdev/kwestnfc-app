@@ -286,6 +286,11 @@ export const api = {
     credit: (uid: string, points: number) =>
       apiWrite('/api/cards/credit', { method: 'POST', body: { uid, points } }),
     // offline‑first block / freeze
+    claim: (uid: string) =>
+      rawFetch<{ ok: boolean; card: CardRecord }>('/api/cards/claim', {
+        method: 'POST',
+        body: JSON.stringify({ uid }),
+      }),
     block: (uid: string) =>
       apiWrite('/api/cards/block', { method: 'POST', body: { uid } }),
     unblock: (uid: string) =>

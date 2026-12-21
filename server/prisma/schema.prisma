@@ -36,6 +36,7 @@ model Tx {
   balance  Int
   seq      Int
   terminal String  @db.VarChar(64)
+  vendorId String? @db.Uuid
   ts       Int
 }
 
@@ -52,6 +53,14 @@ model Grid {
   ver  Int      @default(1)
   ttl  Int?
   items Json
+}
+
+model Terminal {
+  id         String   @id @default(uuid()) @db.Uuid
+  terminalId String   @unique @db.VarChar(64)
+  vendorId   String   @db.Uuid
+  name       String?  @db.VarChar(160)
+  createdAt  DateTime @default(now()) @db.Timestamp(3)
 }
 
 model ReaderConfig {

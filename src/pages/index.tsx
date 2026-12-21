@@ -341,22 +341,27 @@ export default function HomePage() {
   const saveLinkedCard = async () => {
     const uid = linkInput.trim()
     if (!uid || !user) { setError('Enter your card UID.'); return }
+    setError(null)
+    let card: CardRecord | null = null
+    try {
+      // Claim the card for this account in the backend (owner check happens there).
+      const res = await api.cards.claim(uid)
+      card = res?.card ?? null
+      showToast('Card linked to your account')
+    } catch (e: any) {
+      const msg = String(e?.message ?? '')
+      if (msg.includes('404')) { setError('Card not found, or already linked to another account.'); return }
+      if (msg.includes('403')) { setError('That card belongs to another account.'); return }
+      // backend unreachable – keep it locally, link when online
+      showToast('Saved locally – will link when online')
+    }
     try { localStorage.setItem(`kwn_card_${user.uid}`, uid) } catch {}
     setLinkedCardUid(uid)
     setFreezeUid(uid)
     setLinkInput('')
-    setError(null)
-    showToast('Card linked')
-    try {
-      const res: any = await api.cards.get(uid)
-      const card = res?.card ?? res
-      if (card?.uid) {
-        setCards((prev) => {
-          const rest = prev.filter((c) => c.uid !== card.uid)
-          return [card as CardRecord, ...rest]
-        })
-      }
-    } catch { /* will refresh */ }
+    if (card?.uid) {
+      setCards((prev) => [card as CardRecord, ...prev.filter((c) => c.uid !== card.uid)])
+    }
     void refresh()
   }
 

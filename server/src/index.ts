@@ -122,7 +122,27 @@ export function createRoutes(): Router {
     if (!hasPermission(user.role, 'card:view') && !hasPermission(user.role, 'report:view')) {
       return res.status(403).json({ ok: false, error: 'forbidden' })
     }
+    // A user only sees the card(s) linked to their account; staff see all.
+    if (user.role === 'user') {
+      return res.json({ cards: await store.cardsForUser(user.uid) })
+    }
     return res.json({ cards: await store.listCards() })
+  })
+
+  // Link a card to the signed-in user account.
+  router.post('/api/cards/claim', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:view')) {
+      return res.status(403).json({ ok: false, error: 'forbidden' })
+    }
+    const { uid } = req.body ?? {}
+    if (!uid) return res.status(400).json({ ok: false, error: 'bad_request' })
+    const card = await store.claimCard(String(uid), user.uid)
+    if (!card) return res.status(404).json({ ok: false, error: 'not_found_or_taken' })
+    return res.json({ ok: true, card })
   })
 
   router.post('/api/cards', async (req, res) => {
@@ -193,6 +213,10 @@ export function createRoutes(): Router {
     const user = verifyToken(token, JWT_SECRET)
     if (!user) return res.status(401).json({ ok: false })
     const card = await store.getCard(String(req.params.uid))
+    // A user may only read a card linked to their own account.
+    if (card && user.role === 'user' && card.userUid !== user.uid) {
+      return res.status(403).json({ ok: false, error: 'forbidden' })
+    }
     return res.json({ card })
   })
 
@@ -230,7 +254,17 @@ export function createRoutes(): Router {
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
     const user = verifyToken(token, JWT_SECRET)
     if (!user) return res.status(401).json({ ok: false })
-    return res.json({ records: await store.listTxs() })
+    // Scope: admin sees every terminal; a vendor sees their own readers;
+    // a user sees the transactions of the card(s) they claimed.
+    if (user.role === 'admin') {
+      return res.json({ records: await store.listTxs() })
+    }
+    if (user.role === 'vendor') {
+      return res.json({ records: await store.listTxs({ vendorId: user.uid }) })
+    }
+    const mine = await store.cardsForUser(user.uid)
+    if (!mine.length) return res.json({ records: [] })
+    return res.json({ records: await store.listTxs({ uids: mine.map((c) => c.uid) }) })
   })
 
   // Ingest tap records received from the reader over BLE. The app posts them
@@ -247,6 +281,18 @@ export function createRoutes(): Router {
     let saved = 0
     for (const r of items) {
       try {
+        const terminalId = String(r?.terminal ?? process.env.KWN_TERMINAL_ID ?? 'kwestnfc-READER')
+        // Resolve the reader's owner. A vendor auto-claims a new reader the
+        // first time it is used; a vendor can never write records for another
+        // vendor's reader.
+        let owner = await store.getTerminal(terminalId)
+        if (!owner) {
+          if (user.role === 'vendor' || user.role === 'admin') {
+            owner = await store.claimTerminal(terminalId, user.uid)
+          }
+        } else if (user.role === 'vendor' && owner.vendorId !== user.uid) {
+          throw new Error('terminal_not_yours')
+        }
         const out = await store.recordTx({
           uid: String(r?.uid ?? ''),
           type: String(r?.dom ?? r?.type ?? 'tap'),
@@ -254,7 +300,8 @@ export function createRoutes(): Router {
           balance: Number(r?.balance ?? r?.sq ?? 0),
           seq: Number(r?.seq ?? 0),
           // the reader that produced the record, so multiple terminals stay distinct
-          terminal: String(r?.terminal ?? process.env.KWN_TERMINAL_ID ?? 'kwestnfc-READER'),
+          terminal: terminalId,
+          vendorId: owner?.vendorId ?? null,
           ts: Number(r?.ts ?? 0) || Math.floor(Date.now() / 1000),
         })
         if (out) saved++
