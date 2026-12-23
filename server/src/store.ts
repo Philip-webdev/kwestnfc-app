@@ -101,6 +101,16 @@ export const store = {
     })
     if (existing) return null
     const row = await (prisma as any).tx.create({ data: input })
+    // Keep the server-side Card mirror in step with the reader ledger:
+    // debits (TRP) subtract, credits (CRD) add, anything else just touches.
+    const delta = input.type === 'TRP' ? -input.points
+                : input.type === 'CRD' ? input.points : 0
+    await prisma.card.updateMany({
+      where: { uid: input.uid },
+      data: delta !== 0
+        ? { points: { increment: delta }, balance: { increment: delta }, lastSeen: input.ts, seq: input.seq }
+        : { lastSeen: input.ts, seq: input.seq },
+    })
     return {
       id: String(row.id),
       uid: String(row.uid),
