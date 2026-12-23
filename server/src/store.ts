@@ -123,9 +123,19 @@ export const store = {
   },
 
   // A user links their card to their account; the card keeps the owner id.
+  // Cards enrolled on the reader exist only on the card, so the first claim
+  // creates the server-side row.
   async claimCard(uid: string, userUid: string): Promise<CardRecord | null> {
     const card = await prisma.card.findFirst({ where: { uid } })
-    if (!card) return null
+    if (!card) {
+      const created = await prisma.card.create({
+        data: {
+          uid, userUid, points: 0, balance: 0, status: 'active',
+          seq: 0, createdAt: Math.floor(Date.now() / 1000),
+        },
+      })
+      return toCard(created)
+    }
     if (card.userUid && card.userUid !== userUid) return null
     const updated = await prisma.card.update({ where: { id: card.id }, data: { userUid } })
     return toCard(updated)
