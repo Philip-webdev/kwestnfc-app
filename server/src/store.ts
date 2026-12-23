@@ -202,7 +202,16 @@ export const store = {
 
   // ---- vendor earnings (from the ledger) --------------------------------
   async earnings(vendorId?: string): Promise<{ taps: number; earned: number; credited: number }> {
-    const where: Record<string, unknown> = vendorId ? { vendorId } : {}
+    let where: Record<string, unknown> = {}
+    if (vendorId) {
+      // Records ingested before the terminal was claimed carry no vendorId,
+      // so match on the vendor's terminals as well.
+      const terms = await (prisma as any).terminal.findMany({ where: { vendorId }, select: { terminalId: true } })
+      const ids = terms.map((t: any) => String(t.terminalId))
+      where = ids.length
+        ? { OR: [{ vendorId }, { terminal: { in: ids } }] }
+        : { vendorId }
+    }
     const rows = await (prisma as any).tx.findMany({ where, select: { type: true, points: true } })
     let earned = 0
     let credited = 0

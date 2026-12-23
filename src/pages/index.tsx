@@ -520,7 +520,15 @@ export default function HomePage() {
   const doDecideTopup = async (id: string, approve: boolean) => {
     setBusy(true); setError(null)
     try {
+      const req = topupRequests.find((r) => r.id === id)
       await api.topup.decide(id, approve)
+      // Approved credit is applied in the server ledger; also queue it on the
+      // reader so the card itself receives it the next time it is tapped.
+      if (approve && req && ble.isConnected) {
+        try {
+          await ble.sendCommand({ op: 'credit', uid: String(req.cardUid), points: Number(req.points) })
+        } catch { /* reader offline – server credit still stands */ }
+      }
       setTopupRequests((prev) => prev.filter((r) => r.id !== id))
       showToast(approve ? 'Top-up approved' : 'Top-up rejected')
       void refresh()
