@@ -62,6 +62,25 @@ function timeAgo(ts: number) {
   return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString()
 }
 
+// Reader ledger domains. Only sale domains belong to a vendor's activity;
+// credits (CRD), enrolment (ISSUE) and rejected taps are cardholder/admin
+// events and are hidden from vendor views (and filtered server-side too).
+const SALE_TYPES = new Set(['TRP', 'FOD', 'debit'])
+function recType(r: AnyRecord) {
+  return String(r.type ?? r.dom ?? '')
+}
+function isSaleRecord(r: AnyRecord) {
+  return SALE_TYPES.has(recType(r))
+}
+function typeLabel(t: string) {
+  const map: Record<string, string> = {
+    TRP: 'Charge', FOD: 'Food', debit: 'Charge',
+    CRD: 'Top-up', credit: 'Top-up',
+    ISSUE: 'Card issued', issue: 'Card issued',
+  }
+  return map[t] ?? (t || '—')
+}
+
 export default function HomePage() {
   const [user, setUser] = useState<SessionUser | null>(null)
   const [ready, setReady] = useState(false)
@@ -184,6 +203,35 @@ export default function HomePage() {
     }
   }, [])
 
+  // Cloud→reader delivery over BLE: an admin app connected to the reader
+  // acts as a bridge for pending top-up / block / unblock ops when the
+  // reader has no Wi-Fi/MQTT path. Ack only what the reader accepted.
+  const deliverPendingOps = useCallback(async () => {
+    if (!ble.isConnected || !isAdmin(currentUser())) return
+    try {
+      const { ops } = await api.cards.opsPending()
+      const sent: string[] = []
+      for (const op of ops ?? []) {
+        try {
+          if (op.kind === 'credit') {
+            await ble.sendCommand({ op: 'credit', uid: op.cardUid, points: op.points })
+          } else if (op.kind === 'block' || op.kind === 'unblock') {
+            await ble.sendCommand({ op: op.kind, uid: op.cardUid })
+          }
+          sent.push(op.id)
+        } catch { /* reader busy – retry next cycle */ }
+      }
+      if (sent.length) {
+        try { await api.cards.opsAck(sent) } catch { /* will resend; reader applies credits once */ }
+      }
+    } catch { /* offline */ }
+  }, [])
+
+  useEffect(() => {
+    if (bleStatus !== 'connected' || !user || !isAdmin(user)) return
+    void deliverPendingOps()
+  }, [bleStatus, user, deliverPendingOps])
+
   useEffect(() => {
     const off = ble.onStatus((s) => {
       setReader(s); setBleStatus('connected')
@@ -254,9 +302,9 @@ export default function HomePage() {
 
   useEffect(() => {
     if (!user) return
-    const t = window.setInterval(() => { void refresh(); void flushRecords() }, 15000)
+    const t = window.setInterval(() => { void refresh(); void flushRecords(); void deliverPendingOps() }, 15000)
     return () => window.clearInterval(t)
-  }, [user, refresh, flushRecords])
+  }, [user, refresh, flushRecords, deliverPendingOps])
 
   // online/offline detection for the badge
   useEffect(() => {
@@ -286,6 +334,7 @@ export default function HomePage() {
       setBleStatus('connected')
       const mode = ble.connectionMode === 'bridge' ? 'local bridge' : 'Bluetooth'
       showToast(`Reader connected (${mode})`)
+      void deliverPendingOps()
     } catch (e) {
       setBleStatus('disconnected')
       setError(e instanceof Error ? e.message : 'Could not connect to reader')
@@ -351,7 +400,20 @@ export default function HomePage() {
     if (linkedCardUid) return cards.find((c) => c.uid.toLowerCase() === linkedCardUid.toLowerCase()) ?? { uid: linkedCardUid, points: 0, seq: 0, status: 'active' as const }
     return cards[0] ?? null
   }, [cards, linkedCardUid])
-  const recent = useMemo(() => records.slice(0, 6), [records])
+  // Role-scoped activity view:
+  //   admin  – every record (sales, credits, enrolments, tap outcomes)
+  //   vendor – sales (charge) records only – never CRD/ISSUE/other cards
+  //   user   – only records for their linked card
+  const visibleRecords = useMemo(() => {
+    if (user?.role === 'vendor') return records.filter(isSaleRecord)
+    if (user?.role === 'user') {
+      const uid = linkedCardUid.toLowerCase()
+      if (!uid) return []
+      return records.filter((r) => String(r.uid ?? '').toLowerCase() === uid)
+    }
+    return records
+  }, [records, user, linkedCardUid])
+  const recent = useMemo(() => visibleRecords.slice(0, 6), [visibleRecords])
   const roleLabel = user ? (user.role === 'admin' ? 'Admin' : user.role === 'vendor' ? 'Vendor' : 'User') : ''
 
   const saveLinkedCard = async () => {
@@ -444,21 +506,20 @@ export default function HomePage() {
     setBusy(true); setError(null); setNotice(null)
     const pts = parseInt(creditPts, 10) || 200
     try {
-      // The card's points live ON the card: queue the credit on the reader,
-      // it is applied the next time that specific card is presented.
-      if (ble.isConnected) {
-        await ble.sendCommand({ op: 'credit', uid, points: pts })
-      }
-      // Server ledger copy (offline-first).
+      // The card's points live ON the card: queue a credit op on the server
+      // (offline-first). The reader receives it over MQTT when online, or
+      // from this app over BLE, and applies it the next time that specific
+      // card is tapped. The CRD record then updates the server ledger.
       const { ok } = await apiWrite('/api/cards/credit', {
         method: 'POST',
         body: { uid, points: pts },
       } as any)
 
-      if (ble.isConnected) {
-        setNotice(`Top-up queued on the reader (+${pts} pts for ${shortUid(uid)}). Tap that card to apply.`)
+      if (ok && ble.isConnected) {
+        await deliverPendingOps()
+        setNotice(`Top-up queued for ${shortUid(uid)} (+${pts} pts). It applies the next time that card is tapped.`)
       } else if (ok) {
-        setNotice(`Server credit applied (+${pts} pts). Connect the reader to write it to the card.`)
+        setNotice(`Top-up queued (+${pts} pts for ${shortUid(uid)}). The reader will deliver it on its next sync.`)
       } else {
         setNotice('Saved locally – will sync when the server is reachable.')
       }
@@ -520,15 +581,10 @@ export default function HomePage() {
   const doDecideTopup = async (id: string, approve: boolean) => {
     setBusy(true); setError(null)
     try {
-      const req = topupRequests.find((r) => r.id === id)
       await api.topup.decide(id, approve)
-      // Approved credit is applied in the server ledger; also queue it on the
-      // reader so the card itself receives it the next time it is tapped.
-      if (approve && req && ble.isConnected) {
-        try {
-          await ble.sendCommand({ op: 'credit', uid: String(req.cardUid), points: Number(req.points) })
-        } catch { /* reader offline – server credit still stands */ }
-      }
+      // Approval creates a durable credit op for the reader; push it now if
+      // this app is connected to a reader over BLE.
+      if (approve && ble.isConnected) await deliverPendingOps()
       setTopupRequests((prev) => prev.filter((r) => r.id !== id))
       showToast(approve ? 'Top-up approved' : 'Top-up rejected')
       void refresh()
@@ -643,7 +699,7 @@ export default function HomePage() {
   const userRole = isUser(user)
   const navItems: { id: NavId; icon: string; label: string }[] = [
     { id: 'home', icon: 'home', label: 'Home' },
-    { id: 'cards', icon: 'card', label: userRole ? 'My card' : 'Cards' },
+    { id: 'cards', icon: 'card', label: userRole ? 'My card' : vendor ? 'Customers' : 'Cards' },
     { id: 'activity', icon: 'receipt', label: 'Activity' },
     { id: 'account', icon: 'user', label: 'Account' },
   ]
@@ -677,8 +733,8 @@ export default function HomePage() {
 
         <header className="topbar row row--between">
           <div>
-            <h1>{activeNav === 'home' ? `Welcome, ${user.name}` : activeNav === 'cards' ? (userRole ? 'My card' : 'Cards') : activeNav === 'activity' ? 'Activity' : 'Account'}</h1>
-            <p>{activeNav === 'home' ? 'Your campus payments, in one place.' : activeNav === 'cards' ? (userRole ? 'Link your card to view balance and manage it.' : 'Issued cards and balances.') : activeNav === 'activity' ? 'Recent transactions.' : 'Session and security.'}</p>
+            <h1>{activeNav === 'home' ? `Welcome, ${user.name}` : activeNav === 'cards' ? (userRole ? 'My card' : vendor ? 'Customers' : 'Cards') : activeNav === 'activity' ? (vendor ? 'Sales' : 'Activity') : 'Account'}</h1>
+            <p>{activeNav === 'home' ? 'Your campus payments, in one place.' : activeNav === 'cards' ? (userRole ? 'Link your card to view balance and manage it.' : vendor ? 'Cards that have transacted at your reader.' : 'Issued cards and balances.') : activeNav === 'activity' ? (vendor ? 'Charges collected on your reader.' : 'Recent transactions.') : 'Session and security.'}</p>
           </div>
           <div className="row">
             {!isOnline && <span className="pill pill--warn">Offline</span>}
@@ -724,12 +780,12 @@ export default function HomePage() {
               <section className="reward" aria-label="Summary">
                 <div className="row">
                   <div className="symbol"><Icon name={userRole ? 'shield' : 'spark'} /></div>
-                  <span style={{ fontSize: 14 }}>{userRole ? 'Card security' : 'Earnings'}</span>
+                  <span style={{ fontSize: 14 }}>{userRole ? 'Card security' : vendor ? 'Sales' : 'Overview'}</span>
                 </div>
-                <strong>{userRole ? (myCard?.status === 'blocked' ? 'Frozen' : (linkedCardUid ? 'Active' : 'No card')) : `${fmtPts(vendorSummary?.earned ?? totalBalance)} pts`}</strong>
-                <p>{userRole ? (linkedCardUid ? 'Freeze your card instantly if it is lost or stolen.' : 'Link your card to see your balance and manage security.') : `${cards.length} card${cards.length === 1 ? '' : 's'} · ${vendorSummary?.taps ?? records.length} taps · ${fmtPts(vendorSummary?.credited ?? 0)} pts credited`}</p>
+                <strong>{userRole ? (myCard?.status === 'blocked' ? 'Frozen' : (linkedCardUid ? 'Active' : 'No card')) : vendor ? `${fmtPts(vendorSummary?.earned ?? 0)} pts` : `${fmtPts(totalBalance)} pts`}</strong>
+                <p>{userRole ? (linkedCardUid ? 'Freeze your card instantly if it is lost or stolen.' : 'Link your card to see your balance and manage security.') : vendor ? `${vendorSummary?.taps ?? 0} sale${(vendorSummary?.taps ?? 0) === 1 ? '' : 's'} collected on your reader` : `${cards.length} card${cards.length === 1 ? '' : 's'} · ${vendorSummary?.taps ?? 0} sales · ${fmtPts(vendorSummary?.credited ?? 0)} pts credited`}</p>
                 <button className="button link" onClick={() => setActiveNav(userRole ? 'cards' : 'activity')} style={{ padding: 0 }}>
-                  {userRole ? 'Manage card' : 'View activity'} <Icon name="arrow" />
+                  {userRole ? 'Manage card' : vendor ? 'View sales' : 'View activity'} <Icon name="arrow" />
                 </button>
               </section>
             </div>
@@ -794,12 +850,12 @@ export default function HomePage() {
                   </div>
                   <ul className="activity-list">
                     {recent.length === 0 ? (
-                      <li><span className="symbol"><Icon name="spark" /></span><div className="info"><strong>No activity yet</strong><small>{userRole ? 'Your transactions will appear here.' : 'Tap a card to see transactions.'}</small></div></li>
+                      <li><span className="symbol"><Icon name="spark" /></span><div className="info"><strong>No activity yet</strong><small>{userRole ? 'Your transactions will appear here.' : vendor ? 'Sales from your reader will appear here.' : 'Tap a card to see transactions.'}</small></div></li>
                     ) : recent.map((r, i) => (
                       <li key={r.id ?? `${r.uid ?? 'u'}-${r.seq ?? 0}-${i}`}>
-                        <span className="symbol"><Icon name={r.type === 'credit' || r.dom === 'credit' ? 'spark' : 'card'} /></span>
-                        <div className="info"><strong>{(r.type ?? r.dom ?? 'tx').toString()}</strong><small>{shortUid(r.uid ?? '')}</small></div>
-                        <div className="points"><strong>{r.type === 'debit' || r.dom === 'debit' ? '-' : '+'}{fmtPts(r.points ?? r.pts ?? 0)}</strong><small>pts</small></div>
+                        <span className="symbol"><Icon name={isSaleRecord(r) ? 'card' : 'spark'} /></span>
+                        <div className="info"><strong>{typeLabel(recType(r))}</strong><small>{shortUid(r.uid ?? '')}</small></div>
+                        <div className="points"><strong>{isSaleRecord(r) ? '-' : '+'}{fmtPts(r.points ?? r.pts ?? 0)}</strong><small>pts</small></div>
                       </li>
                     ))}
                   </ul>
@@ -837,17 +893,18 @@ export default function HomePage() {
             <div className="card card--flush">
               <div className="table-wrap">
                 {(userRole ? (linkedCardUid ? [myCard].filter(Boolean) : []) : cards).length === 0 ? (
-                  <div className="muted small" style={{ padding: 16 }}>{userRole ? 'No card linked yet. Enter your card UID above.' : 'No cards yet.'}</div>
+                  <div className="muted small" style={{ padding: 16 }}>{userRole ? 'No card linked yet. Enter your card UID above.' : vendor ? 'No customer cards yet – cards appear after a sale on your reader.' : 'No cards yet.'}</div>
                 ) : (
                   <table className="table">
-                    <thead><tr><th>Card</th><th className="right">Balance</th><th>Status</th>{!userRole && <th>Seq</th>}</tr></thead>
+                    <thead><tr><th>Card</th><th className="right">Balance</th><th>Status</th>{admin && <th>Seq</th>}{vendor && <th>Last seen</th>}</tr></thead>
                     <tbody>
                       {(userRole ? [myCard].filter(Boolean) : cards).map((c: any) => (
                         <tr key={c.uid}>
                           <td className="mono">{shortUid(c.uid)}</td>
                           <td className="right mono">{fmtPts(c.points ?? 0)} pts</td>
                           <td><span className={`pill ${c.status === 'active' || !c.status ? 'pill--ok' : 'pill--warn'}`}>{c.status === 'blocked' ? 'frozen' : (c.status ?? 'active')}</span></td>
-                          {!userRole && <td className="mono">{c.seq ?? 0}</td>}
+                          {admin && <td className="mono">{c.seq ?? 0}</td>}
+                          {vendor && <td className="small muted">{c.lastSeen ? timeAgo(Number(c.lastSeen) * 1000) : '—'}</td>}
                         </tr>
                       ))}
                     </tbody>
@@ -868,19 +925,19 @@ export default function HomePage() {
           <section>
             <div className="card card--flush">
               <div className="muted small" style={{ padding: '10px 16px', borderBottom: '1px solid var(--line)' }}>
-                {records.length} row{records.length === 1 ? '' : 's'} stored
+                {visibleRecords.length} row{visibleRecords.length === 1 ? '' : 's'} · {vendor ? 'sales only' : userRole ? 'your card' : 'all activity'}
               </div>
               <div className="table-wrap">
-                {records.length === 0 ? <div className="muted small" style={{ padding: 16 }}>No transactions yet.</div> : (
+                {visibleRecords.length === 0 ? <div className="muted small" style={{ padding: 16 }}>{vendor ? 'No sales yet.' : userRole ? 'No transactions for your card yet.' : 'No transactions yet.'}</div> : (
                   <table className="table">
                     <thead><tr><th>Time</th><th>Card</th><th>Type</th><th className="right">Points</th></tr></thead>
                     <tbody>
-                      {records.map((r, i) => (
+                      {visibleRecords.map((r, i) => (
                         <tr key={r.id ?? `${r.uid ?? 'u'}-${r.seq ?? 0}-${i}`}>
                           <td className="small muted">{timeAgo(r.ts ?? 0)}</td>
                           <td className="mono">{shortUid(r.uid ?? '')}</td>
-                          <td className="mono">{r.type ?? r.dom ?? '—'}</td>
-                          <td className="right mono">{r.type === 'debit' || r.dom === 'debit' ? '-' : '+'}{fmtPts(r.points ?? r.pts ?? 0)}</td>
+                          <td className="mono">{typeLabel(recType(r))}</td>
+                          <td className="right mono">{isSaleRecord(r) ? '-' : '+'}{fmtPts(r.points ?? r.pts ?? 0)}</td>
                         </tr>
                       ))}
                     </tbody>

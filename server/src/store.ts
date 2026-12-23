@@ -5,6 +5,11 @@ const nowSec = () => Math.floor(Date.now() / 1000)
 
 const TERMINAL = process.env.KWN_TERMINAL_ID || 'kwestnfc-READER'
 
+// Reader ledger domains that represent a sale / charge at a merchant reader.
+// Credits (CRD), enrolment (ISSUE) and rejected taps are NOT sales: they are
+// cardholder/admin movements and must never show up in a vendor's activity.
+export const SALE_TYPES = ['TRP', 'FOD', 'debit']
+
 function toCard(r: any): CardRecord {
   return {
     uid: String(r.uid),
@@ -102,15 +107,32 @@ export const store = {
     if (existing) return null
     const row = await (prisma as any).tx.create({ data: input })
     // Keep the server-side Card mirror in step with the reader ledger:
-    // debits (TRP) subtract, credits (CRD) add, anything else just touches.
-    const delta = input.type === 'TRP' ? -input.points
-                : input.type === 'CRD' ? input.points : 0
-    await prisma.card.updateMany({
-      where: { uid: input.uid },
-      data: delta !== 0
-        ? { points: { increment: delta }, balance: { increment: delta }, lastSeen: input.ts, seq: input.seq }
-        : { lastSeen: input.ts, seq: input.seq },
-    })
+    // debits (TRP/FOD/debit) subtract, credits (CRD) add, anything else
+    // just touches. A card enrolled on a reader may not have a server row
+    // yet, so create it on first sight.
+    const isDebit = SALE_TYPES.includes(input.type) || input.type === 'TRP' || input.type === 'FOD'
+    const delta = isDebit ? -input.points : input.type === 'CRD' ? input.points : 0
+    const existingCard = await prisma.card.findFirst({ where: { uid: input.uid } })
+    if (!existingCard) {
+      await prisma.card.create({
+        data: {
+          uid: input.uid,
+          points: Math.max(0, delta),
+          balance: Math.max(0, delta),
+          status: 'active',
+          seq: input.seq,
+          lastSeen: input.ts,
+          createdAt: input.ts || nowSec(),
+        },
+      })
+    } else {
+      await prisma.card.updateMany({
+        where: { uid: input.uid },
+        data: delta !== 0
+          ? { points: { increment: delta }, balance: { increment: delta }, lastSeen: input.ts, seq: input.seq }
+          : { lastSeen: input.ts, seq: input.seq },
+      })
+    }
     return {
       id: String(row.id),
       uid: String(row.uid),
@@ -156,9 +178,47 @@ export const store = {
     return rows.map(toCard)
   },
 
-  async listTxs(filter?: { vendorId?: string; uids?: string[] }): Promise<ReaderRecord[]> {
+  // Cards that have transacted at a vendor's reader(s). Vendor view only:
+  // no userUid / owner info, and only cards the vendor actually saw.
+  async cardsForVendor(vendorId: string): Promise<CardRecord[]> {
+    const terms = await (prisma as any).terminal.findMany({ where: { vendorId }, select: { terminalId: true } })
+    const ids = terms.map((t: any) => String(t.terminalId))
+    const txWhere = ids.length
+      ? { AND: [{ type: { in: SALE_TYPES } }, { OR: [{ vendorId }, { terminal: { in: ids } }] }] }
+      : { AND: [{ type: { in: SALE_TYPES } }, { vendorId }] }
+    const rows = await (prisma as any).tx.findMany({ where: txWhere, select: { uid: true } })
+    const uids: string[] = Array.from(new Set(rows.map((r: any) => String(r.uid))))
+    if (!uids.length) return []
+    const cards = await prisma.card.findMany({ where: { uid: { in: uids } } })
+    return cards.map((c: any) => ({
+      uid: String(c.uid),
+      points: Number(c.points ?? 0),
+      seq: Number(c.seq ?? 0),
+      status: String(c.status || 'active') as 'active' | 'blocked',
+      userUid: null,
+      lastSeen: c.lastSeen ? Number(c.lastSeen) : null,
+      createdAt: 0,
+    }))
+  },
+
+  async listTxs(filter?: { vendorId?: string; uids?: string[]; saleOnly?: boolean }): Promise<ReaderRecord[]> {
     const where: Record<string, unknown> = {}
-    if (filter?.vendorId) where.vendorId = filter.vendorId
+    if (filter?.vendorId) {
+      // Vendor scope: only their readers (records ingested before the
+      // terminal was claimed may carry no vendorId) AND only sale domains.
+      const terms = await (prisma as any).terminal.findMany({ where: { vendorId: filter.vendorId }, select: { terminalId: true } })
+      const ids = terms.map((t: any) => String(t.terminalId))
+      const scope = ids.length
+        ? { OR: [{ vendorId: filter.vendorId }, { terminal: { in: ids } }] }
+        : { vendorId: filter.vendorId }
+      if (filter.saleOnly) {
+        where.AND = [scope, { type: { in: SALE_TYPES } }]
+      } else {
+        Object.assign(where, scope)
+      }
+    } else if (filter?.saleOnly) {
+      where.type = { in: SALE_TYPES }
+    }
     if (filter?.uids) where.uid = { in: filter.uids }
     const rows = await (prisma as any).tx.findMany({ where, orderBy: { ts: 'desc' }, take: 200 })
     return rows.map((r: any) => ({
@@ -201,6 +261,9 @@ export const store = {
   },
 
   // ---- vendor earnings (from the ledger) --------------------------------
+  // Sales only: CRD (top-ups) and ISSUE (enrolment) are never earnings.
+  // For a vendor, credited is always 0: what the admin credited to cards is
+  // not the vendor's business. Admin gets the platform-wide picture.
   async earnings(vendorId?: string): Promise<{ taps: number; earned: number; credited: number }> {
     let where: Record<string, unknown> = {}
     if (vendorId) {
@@ -208,18 +271,65 @@ export const store = {
       // so match on the vendor's terminals as well.
       const terms = await (prisma as any).terminal.findMany({ where: { vendorId }, select: { terminalId: true } })
       const ids = terms.map((t: any) => String(t.terminalId))
-      where = ids.length
+      const scope = ids.length
         ? { OR: [{ vendorId }, { terminal: { in: ids } }] }
         : { vendorId }
+      where = { AND: [scope, { type: { in: SALE_TYPES } }] }
     }
     const rows = await (prisma as any).tx.findMany({ where, select: { type: true, points: true } })
     let earned = 0
     let credited = 0
+    let sales = 0
     for (const r of rows) {
-      if (r.type === 'TRP') earned += Number(r.points)
-      else if (r.type === 'CRD') credited += Number(r.points)
+      if (SALE_TYPES.includes(r.type)) { earned += Number(r.points); sales++ }
+      else if (!vendorId && r.type === 'CRD') credited += Number(r.points)
     }
-    return { taps: rows.length, earned, credited }
+    return { taps: sales, earned, credited }
+  },
+
+  // ---- card op outbox (cloud -> reader) ----------------------------------
+  // Credits travel as ops because the card itself is the source of truth:
+  // the points only exist once the reader applies them on that card's tap
+  // and the resulting CRD record reaches the server ledger.
+  async createCardOp(input: { cardUid: string; kind: 'credit' | 'block' | 'unblock'; points?: number; source?: string; createdBy?: string }): Promise<any> {
+    const op = await (prisma as any).cardOp.create({
+      data: {
+        cardUid: input.cardUid,
+        kind: input.kind,
+        points: input.kind === 'credit' ? Math.max(0, Number(input.points ?? 0)) : 0,
+        status: 'pending',
+        source: input.source ?? null,
+        createdBy: input.createdBy ?? null,
+      },
+    })
+    if (input.kind === 'block') {
+      // Server-side card mirror reflects the freeze immediately; the reader
+      // still needs the op to block taps locally.
+      const card = await prisma.card.findFirst({ where: { uid: input.cardUid } })
+      if (card) await prisma.card.update({ where: { id: card.id }, data: { status: 'blocked' } })
+    } else if (input.kind === 'unblock') {
+      const card = await prisma.card.findFirst({ where: { uid: input.cardUid } })
+      if (card) await prisma.card.update({ where: { id: card.id }, data: { status: 'active' } })
+    }
+    return op
+  },
+
+  async listPendingOps(limit = 50): Promise<any[]> {
+    return (prisma as any).cardOp.findMany({ where: { status: 'pending' }, orderBy: { createdAt: 'asc' }, take: limit })
+  },
+
+  async ackOps(ids: string[]): Promise<number> {
+    if (!ids.length) return 0
+    const res = await (prisma as any).cardOp.updateMany({
+      where: { id: { in: ids }, status: 'pending' },
+      data: { status: 'delivered', deliveredAt: new Date() },
+    })
+    return Number(res.count ?? 0)
+  },
+
+  async listTerminals(): Promise<string[]> {
+    const rows = await (prisma as any).terminal.findMany({ select: { terminalId: true } })
+    return rows.map((t: any) => String(t.terminalId))
   },
 
   async block(uid: string): Promise<CardRecord | null> {

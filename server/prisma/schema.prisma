@@ -66,6 +66,22 @@ model TopUpRequest {
   decidedAt DateTime? @db.Timestamp(3)
 }
 
+// Durable outbox of card operations the cloud must deliver to the reader.
+// A credit lives ON the card, so it only takes effect the next time that
+// specific card is tapped on a reader that received the op. status flips
+// pending -> delivered when the reader (or the admin app over BLE) acks it.
+model CardOp {
+  id          String    @id @default(uuid()) @db.Uuid
+  cardUid     String    @db.VarChar(32)
+  kind        String    @db.VarChar(16)   // credit | block | unblock
+  points      Int       @default(0)
+  status      String    @default("pending") @db.VarChar(16)
+  source      String?   @db.VarChar(32)   // topup_request | admin | user
+  createdBy   String?   @db.VarChar(64)
+  createdAt   DateTime  @default(now()) @db.Timestamp(3)
+  deliveredAt DateTime? @db.Timestamp(3)
+}
+
 model SyncOp {
   id        String   @id @default(uuid()) @db.Uuid
   localId   String   @unique @db.VarChar(64)

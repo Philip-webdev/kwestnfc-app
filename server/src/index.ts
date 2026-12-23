@@ -3,6 +3,7 @@ import { randomBytes, scryptSync, timingSafeEqual } from 'crypto'
 import { signToken, verifyToken, hasPermission, Role, User } from './rbac'
 import { store } from './store'
 import { readerSync } from './reader'
+import { emitCardOp } from './ops'
 import { prisma } from './db'
 
 const JWT_SECRET = process.env.KWN_JWT_SECRET || 'kwestnfc-dev-secret-change-me'
@@ -121,9 +122,13 @@ export function createRoutes(): Router {
     if (!hasPermission(user.role, 'card:view') && !hasPermission(user.role, 'report:view')) {
       return res.status(403).json({ ok: false, error: 'forbidden' })
     }
-    // A user only sees the card(s) linked to their account; staff see all.
+    // A user only sees the card(s) linked to their account; a vendor only
+    // sees cards that transacted at their own reader(s); admin sees all.
     if (user.role === 'user') {
       return res.json({ cards: await store.cardsForUser(user.uid) })
+    }
+    if (user.role === 'vendor') {
+      return res.json({ cards: await store.cardsForVendor(user.uid) })
     }
     return res.json({ cards: await store.listCards() })
   })
@@ -185,11 +190,22 @@ export function createRoutes(): Router {
     const { id, approve } = req.body ?? {}
     const row = await store.getTopUp(String(id))
     if (!row || row.status !== 'pending') return res.status(400).json({ ok: false, error: 'not_pending' })
+    let op: any = null
     if (approve) {
-      await store.credit(row.cardUid, row.points)
+      // The card is the source of truth: queue a credit op for the reader
+      // instead of adding points to the server mirror. The points appear
+      // only when that card is next tapped and the CRD record syncs back.
+      op = await store.createCardOp({
+        cardUid: row.cardUid,
+        kind: 'credit',
+        points: row.points,
+        source: 'topup_request',
+        createdBy: user.uid,
+      })
+      await emitCardOp({ id: String(op.id), cardUid: String(op.cardUid), kind: 'credit', points: Number(op.points) })
     }
     await store.decideTopUp(String(id), !!approve, user.uid)
-    return res.json({ ok: true })
+    return res.json({ ok: true, op })
   })
 
   // ---- earnings summary --------------------------------------------------
@@ -237,8 +253,19 @@ export function createRoutes(): Router {
     if (!hasPermission(user.role, 'card:credit')) return res.status(403).json({ ok: false, error: 'forbidden' })
     const { uid, points } = req.body ?? {}
     if (!uid || !points) return res.status(400).json({ ok: false, error: 'bad_request' })
-    const txs = await store.credit(String(uid), Number(points))
-    return res.json({ txs })
+    const pts = Number(points)
+    if (pts <= 0) return res.status(400).json({ ok: false, error: 'bad_request' })
+    // Queue a credit op; the reader applies it the next time that card is
+    // tapped and the CRD record then updates the server ledger + mirror.
+    const op = await store.createCardOp({
+      cardUid: String(uid),
+      kind: 'credit',
+      points: pts,
+      source: 'admin',
+      createdBy: user.uid,
+    })
+    await emitCardOp({ id: String(op.id), cardUid: String(op.cardUid), kind: 'credit', points: Number(op.points) })
+    return res.json({ ok: true, queued: true, op })
   })
 
   router.post('/api/cards/block', async (req, res) => {
@@ -250,7 +277,13 @@ export function createRoutes(): Router {
     const { uid } = req.body ?? {}
     if (!uid) return res.status(400).json({ ok: false, error: 'bad_request' })
     const card = await store.block(String(uid))
-    return res.json({ ok: true, card })
+    // The status update alone only stops the server mirror; readers need the
+    // op so the physical card is refused at every terminal.
+    const op = await store.createCardOp({
+      cardUid: String(uid), kind: 'block', source: user.role, createdBy: user.uid,
+    })
+    await emitCardOp({ id: String(op.id), cardUid: String(op.cardUid), kind: 'block', points: 0 })
+    return res.json({ ok: true, card, op })
   })
 
   router.post('/api/cards/unblock', async (req, res) => {
@@ -262,7 +295,38 @@ export function createRoutes(): Router {
     const { uid } = req.body ?? {}
     if (!uid) return res.status(400).json({ ok: false, error: 'bad_request' })
     const card = await store.unblock(String(uid))
-    return res.json({ ok: true, card })
+    const op = await store.createCardOp({
+      cardUid: String(uid), kind: 'unblock', source: user.role, createdBy: user.uid,
+    })
+    await emitCardOp({ id: String(op.id), cardUid: String(op.cardUid), kind: 'unblock', points: 0 })
+    return res.json({ ok: true, card, op })
+  })
+
+  // ---- card op outbox delivery (admin app as a BLE bridge) ----------------
+  // Pending cloud->reader ops. The admin app pulls these when connected to
+  // a reader over BLE, forwards them as BLE commands, then acks the ids.
+  router.get('/api/cards/ops/pending', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:credit')) return res.status(403).json({ ok: false, error: 'forbidden' })
+    const rows = await store.listPendingOps(50)
+    return res.json({ ops: rows.map((r: any) => ({
+      id: String(r.id), cardUid: String(r.cardUid), kind: String(r.kind),
+      points: Number(r.points ?? 0), createdAt: r.createdAt,
+    })) })
+  })
+
+  router.post('/api/cards/ops/ack', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:credit')) return res.status(403).json({ ok: false, error: 'forbidden' })
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map((x: any) => String(x)) : []
+    const n = await store.ackOps(ids)
+    return res.json({ ok: true, acked: n })
   })
 
   router.get('/api/cards/:uid', async (req, res) => {
@@ -318,7 +382,9 @@ export function createRoutes(): Router {
       return res.json({ records: await store.listTxs() })
     }
     if (user.role === 'vendor') {
-      return res.json({ records: await store.listTxs({ vendorId: user.uid }) })
+      // Vendor activity is sales only: credits (CRD), enrolments (ISSUE) and
+      // rejected taps belong to the cardholder/admin, never the merchant.
+      return res.json({ records: await store.listTxs({ vendorId: user.uid, saleOnly: true }) })
     }
     const mine = await store.cardsForUser(user.uid)
     if (!mine.length) return res.json({ records: [] })

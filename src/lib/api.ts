@@ -284,6 +284,14 @@ export const api = {
       apiWrite('/api/cards/block', { method: 'POST', body: { uid } }),
     unblock: (uid: string) =>
       apiWrite('/api/cards/unblock', { method: 'POST', body: { uid } }),
+    // cloud→reader op outbox (top-ups / block / unblock)
+    opsPending: () =>
+      rawFetch<{ ops: Array<{ id: string; cardUid: string; kind: string; points: number }> }>('/api/cards/ops/pending'),
+    opsAck: (ids: string[]) =>
+      rawFetch<{ ok: boolean; acked: number }>('/api/cards/ops/ack', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      }),
   },
 
   // -----------------------------------------------------------------------
