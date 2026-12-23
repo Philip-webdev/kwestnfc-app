@@ -91,6 +91,7 @@ export default function HomePage() {
   const [linkInput, setLinkInput] = useState('')
   const [wifiSsid, setWifiSsid] = useState('')
   const [wifiPass, setWifiPass] = useState('')
+  const [bleDebug, setBleDebug] = useState('')
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login')
   const [authName, setAuthName] = useState('')
   const [authEmail, setAuthEmail] = useState('')
@@ -182,18 +183,27 @@ export default function HomePage() {
       setReader(s); setBleStatus('connected')
       // append every tap outcome (OK, INSUFFICIENT, ...) to the activity table
       const n = Number(s.tap_n ?? 0)
+      // the reader's counter restarts at 0 on reboot – reset our high-water
+      // mark when it goes backwards
+      if (n < lastTapN.current) lastTapN.current = 0
       if (n > lastTapN.current) {
         lastTapN.current = n
         const result = String(s.last ?? 'tap')
         const uid = String(s.last_uid ?? '')
         const ts = Date.now()
+        const sig = `${n}-${uid}-${result}`
+        setNotice(`Tap ${n}: ${result}`)
         void saveTapEvent({ n, uid, result, ts }).catch(() => {})
         setRecords((prev) => {
-          // a reload resets the in-memory counter while IndexedDB already has
-          // this tap – never insert the same id twice
-          if (prev.some((p) => p.id === `tap-${n}`)) return prev
+          // Deduplicate only against *recent* rows with the same signature:
+          // the reader re-notifies the same tap, but its counter restarts on
+          // reboot – an old row with the same number is a different tap.
+          const dup = prev.some((p) =>
+            String(p.id ?? '').startsWith(`tap-${sig}-`) &&
+            Math.abs((p.ts ?? 0) - ts) < 90_000)
+          if (dup) return prev
           return [{
-            id: `tap-${n}`, seq: n, uid, dom: result, type: result, points: 0, ts,
+            id: `tap-${sig}-${ts}`, seq: n, uid, dom: result, type: result, points: 0, ts,
           }, ...prev].slice(0, 300)
         })
       }
@@ -228,8 +238,8 @@ export default function HomePage() {
       setRecords((prev) => {
         const known = new Set(prev.map((p) => p.id))
         const restored = evs
-          .filter((e) => !known.has(`tap-${e.n}`))
-          .map((e) => ({ id: `tap-${e.n}`, seq: e.n, uid: e.uid, dom: e.result, type: e.result, points: 0, ts: e.ts }))
+          .filter((e) => !known.has(`tap-${e.n}-${e.uid}-${e.result}-${e.ts}`))
+          .map((e) => ({ id: `tap-${e.n}-${e.uid}-${e.result}-${e.ts}`, seq: e.n, uid: e.uid, dom: e.result, type: e.result, points: 0, ts: e.ts }))
         return [...prev, ...restored].sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0)).slice(0, 300)
       })
     }).catch(() => {})
@@ -435,9 +445,10 @@ export default function HomePage() {
     } as any)
 
     if (ok) {
-      showToast('Credit cached locally – will sync when online')
+      showToast('Credit applied')
     } else {
-      showToast('Could not cache credit – network may be down')
+      // the write is always cached in IndexedDB first – it will retry
+      showToast('Saved locally – will sync when the server is reachable')
     }
 
     setModal(null); await refresh()
@@ -475,6 +486,24 @@ export default function HomePage() {
       void refresh()
     } catch {
       showToast('Sync failed – check your connection')
+    }
+  }
+
+  // Diagnostic: list every BLE device the native scanner sees, or the exact
+  // error, so a phone without devtools can still show what's happening.
+  const doBleDebug = async () => {
+    setBleDebug('scanning…')
+    try {
+      const isNative = (globalThis as any).Capacitor?.isNativePlatform?.()
+      if (!isNative) { setBleDebug('Not running in the native app (using the bridge/browser instead).'); return }
+      const { BleClient } = await import('@capacitor-community/bluetooth-le')
+      await BleClient.initialize({ androidNeverForLocation: true })
+      const devs = await BleClient.getDevices([])
+      setBleDebug(devs.length
+        ? devs.map((d: any) => `${d.name ?? '(no name)'}  ${d.deviceId}`).join('\n')
+        : 'Scan finished: 0 devices. (Permission or Bluetooth-off?)')
+    } catch (e: any) {
+      setBleDebug('Error: ' + (e?.message ?? String(e)))
     }
   }
 
@@ -777,6 +806,9 @@ export default function HomePage() {
         {activeNav === 'activity' && (
           <section>
             <div className="card card--flush">
+              <div className="muted small" style={{ padding: '10px 16px', borderBottom: '1px solid var(--line)' }}>
+                {records.length} row{records.length === 1 ? '' : 's'} stored
+              </div>
               <div className="table-wrap">
                 {records.length === 0 ? <div className="muted small" style={{ padding: 16 }}>No transactions yet.</div> : (
                   <table className="table">
@@ -901,6 +933,7 @@ export default function HomePage() {
                 <div className="row row--between"><span className="muted">Online</span><strong>{reader?.online ? 'Yes' : 'No'}</strong></div>
                 <div className="row row--between"><span className="muted">Pending sync</span><strong>{reader?.pending ?? 0}</strong></div>
                 <div className="row row--between"><span className="muted">Alerts</span><strong>{reader?.esc ?? 0}{reader?.esc_code ? ` (${reader.esc_code})` : ''}</strong></div>
+                <div className="row row--between"><span className="muted">Taps</span><strong>{reader?.tap_n ?? '—'}{reader?.last ? ` · ${reader.last}` : ''}{reader?.last_uid ? ` · ${reader.last_uid}` : ''}</strong></div>
                 <div className="divider" />
                 <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
                   {bleStatus !== 'connected' ? <button className="btn btn--primary" onClick={connectBle}>Connect reader</button> : <button className="btn btn--secondary" onClick={disconnectBle}>Disconnect</button>}
@@ -924,6 +957,8 @@ export default function HomePage() {
                       <input className="input" type="password" value={wifiPass} onChange={(e) => setWifiPass(e.target.value)} placeholder="Leave empty for open networks" />
                     </label>
                     <button className="btn btn--primary" onClick={doSetWifi}>Save Wi-Fi</button>
+                    <button className="btn btn--secondary" onClick={() => void doBleDebug()}>BLE debug scan</button>
+                    {bleDebug && <pre className="pre" style={{ whiteSpace: 'pre-wrap' }}>{bleDebug}</pre>}
                   </>
                 )}
               </div>

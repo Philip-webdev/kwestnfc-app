@@ -1,6 +1,8 @@
 import { prisma } from './db'
 import type { CardRecord, ReaderRecord, TxRecord } from '../src/types-shared'
 
+const nowSec = () => Math.floor(Date.now() / 1000)
+
 const TERMINAL = process.env.KWN_TERMINAL_ID || 'kwestnfc-READER'
 
 function toCard(r: any): CardRecord {
@@ -34,7 +36,7 @@ export const store = {
         balance: points,
         status: 'active',
         seq: 1,
-        createdAt: Date.now(),
+        createdAt: nowSec(),
       },
     })
     const tx: TxRecord = {
@@ -45,7 +47,7 @@ export const store = {
       balance: points,
       seq: 1,
       terminal: TERMINAL,
-      ts: Date.now(),
+      ts: nowSec(),
     }
     // tx rows are append-only; create via prisma model mapping not yet
     // wired, so we record the issue locally by pushing into the card only.
@@ -58,7 +60,7 @@ export const store = {
     // one statement, so two concurrent charges can never both pass.
     const res = await prisma.card.updateMany({
       where: { uid, status: 'active', points: { gte: price } },
-      data: { points: { decrement: price }, balance: { decrement: price }, lastSeen: Date.now() },
+      data: { points: { decrement: price }, balance: { decrement: price }, lastSeen: nowSec() },
     })
     if (res.count === 0) {
       const card = await prisma.card.findFirst({ where: { uid } })
@@ -69,7 +71,7 @@ export const store = {
     const card = await prisma.card.findFirst({ where: { uid } })
     const newBalance = Number(card?.points ?? 0)
     const t = await (prisma as any).tx.create({
-      data: { uid, type: 'debit', points: price, balance: newBalance, seq: 1, terminal: TERMINAL, ts: Date.now() },
+      data: { uid, type: 'debit', points: price, balance: newBalance, seq: 1, terminal: TERMINAL, ts: nowSec() },
     })
     return [t]
   },
@@ -77,13 +79,13 @@ export const store = {
   async credit(uid: string, points: number): Promise<TxRecord[]> {
     const res = await prisma.card.updateMany({
       where: { uid },
-      data: { points: { increment: points }, balance: { increment: points }, lastSeen: Date.now() },
+      data: { points: { increment: points }, balance: { increment: points }, lastSeen: nowSec() },
     })
     if (res.count === 0) throw new Error('card_not_found')
     const card = await prisma.card.findFirst({ where: { uid } })
     const newBalance = Number(card?.points ?? 0)
     const t = await (prisma as any).tx.create({
-      data: { uid, type: 'credit', points, balance: newBalance, seq: 1, terminal: TERMINAL, ts: Date.now() },
+      data: { uid, type: 'credit', points, balance: newBalance, seq: 1, terminal: TERMINAL, ts: nowSec() },
     })
     return [t]
   },
