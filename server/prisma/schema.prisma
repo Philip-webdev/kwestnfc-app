@@ -55,6 +55,17 @@ model Grid {
   items Json
 }
 
+model TopUpRequest {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  cardUid   String    @db.VarChar(32)
+  points    Int
+  status    String    @default("pending") @db.VarChar(16)
+  createdAt DateTime  @default(now()) @db.Timestamp(3)
+  decidedBy String?   @db.Uuid
+  decidedAt DateTime? @db.Timestamp(3)
+}
+
 model SyncOp {
   id        String   @id @default(uuid()) @db.Uuid
   localId   String   @unique @db.VarChar(64)

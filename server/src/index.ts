@@ -144,6 +144,65 @@ export function createRoutes(): Router {
     return res.json({ ok: true, card })
   })
 
+  // ---- top-up requests ---------------------------------------------------
+  // A user asks to top up their card; an admin approves, which applies the
+  // credit to the server ledger (the reader command is sent by the admin app).
+  router.post('/api/topup/request', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:view')) return res.status(403).json({ ok: false, error: 'forbidden' })
+    const { cardUid, points } = req.body ?? {}
+    const pts = Number(points)
+    if (!cardUid || !pts || pts <= 0) return res.status(400).json({ ok: false, error: 'bad_request' })
+    const card = await store.getCard(String(cardUid))
+    if (!card) return res.status(404).json({ ok: false, error: 'card_not_found' })
+    if (user.role === 'user' && card.userUid !== user.uid) {
+      return res.status(403).json({ ok: false, error: 'not_your_card' })
+    }
+    const row = await store.createTopUp({ userId: user.uid, cardUid: String(cardUid), points: pts })
+    return res.json({ ok: true, request: row })
+  })
+
+  router.get('/api/topup/requests', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    const rows = user.role === 'admin'
+      ? await store.listTopUps({ status: 'pending' })
+      : await store.listTopUps({ userId: user.uid })
+    return res.json({ requests: rows })
+  })
+
+  router.post('/api/topup/decide', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (!hasPermission(user.role, 'card:credit')) return res.status(403).json({ ok: false, error: 'forbidden' })
+    const { id, approve } = req.body ?? {}
+    const row = await store.getTopUp(String(id))
+    if (!row || row.status !== 'pending') return res.status(400).json({ ok: false, error: 'not_pending' })
+    if (approve) {
+      await store.credit(row.cardUid, row.points)
+    }
+    await store.decideTopUp(String(id), !!approve, user.uid)
+    return res.json({ ok: true })
+  })
+
+  // ---- earnings summary --------------------------------------------------
+  router.get('/api/vendor/summary', async (req, res) => {
+    const auth = req.headers.authorization ?? ''
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+    const user = verifyToken(token, JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (user.role === 'vendor') return res.json(await store.earnings(user.uid))
+    if (user.role === 'admin') return res.json(await store.earnings())
+    return res.json({ taps: 0, earned: 0, credited: 0 })
+  })
+
   router.post('/api/cards', async (req, res) => {
     const auth = req.headers.authorization ?? ''
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''

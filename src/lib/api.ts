@@ -302,6 +302,27 @@ export const api = {
   },
 
   // -----------------------------------------------------------------------
+  // Top-up requests (user asks, admin approves)
+  // -----------------------------------------------------------------------
+  topup: {
+    request: (cardUid: string, points: number) =>
+      rawFetch<{ ok: boolean; request: any }>('/api/topup/request', {
+        method: 'POST',
+        body: JSON.stringify({ cardUid, points }),
+      }),
+    list: () => rawFetch<{ requests: any[] }>('/api/topup/requests'),
+    decide: (id: string, approve: boolean) =>
+      rawFetch<{ ok: boolean }>('/api/topup/decide', {
+        method: 'POST',
+        body: JSON.stringify({ id, approve }),
+      }),
+  },
+
+  vendor: {
+    summary: () => rawFetch<{ taps: number; earned: number; credited: number }>('/api/vendor/summary'),
+  },
+
+  // -----------------------------------------------------------------------
   // Auto‑sync control
   // -----------------------------------------------------------------------
   startAutoSync: (intervalMs = 30_000) => startAutoSync(intervalMs),

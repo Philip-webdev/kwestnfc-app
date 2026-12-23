@@ -135,12 +135,13 @@ export class BLEManager {
       }
     }
     if (!deviceId) {
-      // Normal OS picker – pair once, then it is remembered. Filter only
-      // on the advertised service UUID: the name is in the scan response
-      // and some Android stacks drop it during filtered scans.
+      // Normal OS picker – pair once, then it is remembered. No `services`
+      // filter: Android applies that as a hardware filter to the main
+      // advertisement, and our 128-bit service UUID is in the scan response,
+      // so a filtered scan finds nothing. Unfiltered, the picker lists every
+      // nearby BLE device and the user picks the reader by name.
       const dev = await BleClient.requestDevice({
-        services: [SERVICE],
-        optionalServices: [RECS, CMD, STAT, GRID],
+        optionalServices: [SERVICE, RECS, CMD, STAT, GRID],
       })
       void name
       deviceId = dev.deviceId

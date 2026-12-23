@@ -173,6 +173,46 @@ export const store = {
     })) as ReaderRecord[]
   },
 
+  // ---- top-up requests --------------------------------------------------
+  async createTopUp(input: { userId: string; cardUid: string; points: number }): Promise<any> {
+    return (prisma as any).topUpRequest.create({ data: input })
+  },
+
+  async listTopUps(filter?: { userId?: string; status?: string }): Promise<any[]> {
+    const where: Record<string, unknown> = {}
+    if (filter?.userId) where.userId = filter.userId
+    if (filter?.status) where.status = filter.status
+    return (prisma as any).topUpRequest.findMany({ where, orderBy: { createdAt: 'desc' }, take: 100 })
+  },
+
+  async getTopUp(id: string): Promise<any | null> {
+    return (prisma as any).topUpRequest.findUnique({ where: { id } })
+  },
+
+  async decideTopUp(id: string, approved: boolean, adminId: string): Promise<any> {
+    return (prisma as any).topUpRequest.update({
+      where: { id },
+      data: {
+        status: approved ? 'approved' : 'rejected',
+        decidedBy: adminId,
+        decidedAt: new Date(),
+      },
+    })
+  },
+
+  // ---- vendor earnings (from the ledger) --------------------------------
+  async earnings(vendorId?: string): Promise<{ taps: number; earned: number; credited: number }> {
+    const where: Record<string, unknown> = vendorId ? { vendorId } : {}
+    const rows = await (prisma as any).tx.findMany({ where, select: { type: true, points: true } })
+    let earned = 0
+    let credited = 0
+    for (const r of rows) {
+      if (r.type === 'TRP') earned += Number(r.points)
+      else if (r.type === 'CRD') credited += Number(r.points)
+    }
+    return { taps: rows.length, earned, credited }
+  },
+
   async block(uid: string): Promise<CardRecord | null> {
     const card = await prisma.card.findFirst({ where: { uid } })
     if (!card) throw new Error('card_not_found')

@@ -35,7 +35,7 @@ function Icon({ name, className = 'icon', style }: { name: string; className?: s
 }
 
 type NavId = 'home' | 'cards' | 'activity' | 'account'
-type ModalId = 'issue' | 'debit' | 'credit' | 'reader' | 'freeze' | null
+type ModalId = 'issue' | 'debit' | 'credit' | 'reader' | 'freeze' | 'topup' | 'topups' | null
 
 type AnyRecord = {
   id?: string
@@ -92,6 +92,9 @@ export default function HomePage() {
   const [wifiSsid, setWifiSsid] = useState('')
   const [wifiPass, setWifiPass] = useState('')
   const [bleDebug, setBleDebug] = useState('')
+  const [topupPoints, setTopupPoints] = useState('1000')
+  const [topupRequests, setTopupRequests] = useState<any[]>([])
+  const [vendorSummary, setVendorSummary] = useState<{ taps: number; earned: number; credited: number } | null>(null)
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login')
   const [authName, setAuthName] = useState('')
   const [authEmail, setAuthEmail] = useState('')
@@ -139,6 +142,9 @@ export default function HomePage() {
           }
         } catch { /* ignore */ }
       }
+      // earnings summary + pending top-up requests (role-scoped by the backend)
+      try { setVendorSummary(await api.vendor.summary()) } catch { /* offline */ }
+      try { setTopupRequests((await api.topup.list()).requests ?? []) } catch { /* offline */ }
     } catch { /* local mode */ }
   }, [linkedCardUid])
 
@@ -437,22 +443,31 @@ export default function HomePage() {
     if (!uid) { setError('Enter the card UID.'); return }
     setBusy(true); setError(null); setNotice(null)
     const pts = parseInt(creditPts, 10) || 200
+    try {
+      // The card's points live ON the card: queue the credit on the reader,
+      // it is applied the next time that specific card is presented.
+      if (ble.isConnected) {
+        await ble.sendCommand({ op: 'credit', uid, points: pts })
+      }
+      // Server ledger copy (offline-first).
+      const { ok } = await apiWrite('/api/cards/credit', {
+        method: 'POST',
+        body: { uid, points: pts },
+      } as any)
 
-    // ----> offline‑first write <----
-    const { ok } = await apiWrite('/api/cards/credit', {
-      method: 'POST',
-      body: { uid, points: pts },
-    } as any)
-
-    if (ok) {
-      showToast('Credit applied')
-    } else {
-      // the write is always cached in IndexedDB first – it will retry
-      showToast('Saved locally – will sync when the server is reachable')
+      if (ble.isConnected) {
+        setNotice(`Top-up queued on the reader (+${pts} pts for ${shortUid(uid)}). Tap that card to apply.`)
+      } else if (ok) {
+        setNotice(`Server credit applied (+${pts} pts). Connect the reader to write it to the card.`)
+      } else {
+        setNotice('Saved locally – will sync when the server is reachable.')
+      }
+      setModal(null); await refresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Top-up failed')
+    } finally {
+      setBusy(false)
     }
-
-    setModal(null); await refresh()
-    setBusy(false)
   }
 
   const doFreeze = async () => {
@@ -460,23 +475,58 @@ export default function HomePage() {
     const uid = (freezeUid || myCard?.uid || linkedCardUid || '').trim()
     if (!uid) { setError('No card to freeze.'); return }
     setBusy(true); setError(null); setNotice(null)
+    try {
+      // Tell the reader too, so the physical card is blocked immediately.
+      if (ble.isConnected) {
+        await ble.sendCommand({ op: 'block', uid })
+      }
+      // Server copy (offline-first).
+      const { ok } = await apiWrite('/api/cards/block', {
+        method: 'POST',
+        body: { uid },
+      } as any)
 
-    // ----> offline‑first write <----
-    const { ok } = await apiWrite('/api/cards/block', {
-      method: 'POST',
-      body: { uid },
-    } as any)
-
-    if (ok) {
-      // update UI immediately so the user sees the freeze even before sync
-      setCards((prev) => prev.map((c) => c.uid.toLowerCase() === uid.toLowerCase() ? { ...c, status: 'blocked' } : c))
-      setNotice(`Card ${shortUid(uid)} frozen. Contact admin for a replacement.`)
-    } else {
-      setError('Could not freeze card – network unavailable; will try again when online')
+      if (ok || ble.isConnected) {
+        // update UI immediately so the user sees the freeze even before sync
+        setCards((prev) => prev.map((c) => c.uid.toLowerCase() === uid.toLowerCase() ? { ...c, status: 'blocked' } : c))
+        setNotice(`Card ${shortUid(uid)} frozen. Contact admin for a replacement.`)
+      } else {
+        setError('Could not freeze card – network unavailable; will try again when online')
+      }
+      setModal(null); await refresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not freeze card')
+    } finally {
+      setBusy(false)
     }
+  }
 
-    setModal(null); await refresh()
-    setBusy(false)
+  const doTopupRequest = async () => {
+    const uid = (linkedCardUid || myCard?.uid || '').trim()
+    if (!uid) { setError('Link your card first (My card → Link card).'); return }
+    const pts = parseInt(topupPoints, 10) || 0
+    if (pts <= 0) { setError('Enter a valid amount.'); return }
+    setBusy(true); setError(null)
+    try {
+      await api.topup.request(uid, pts)
+      setNotice(`Top-up request for ${fmtPts(pts)} pts sent for approval.`)
+      setModal(null)
+      void refresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not send the request')
+    } finally { setBusy(false) }
+  }
+
+  const doDecideTopup = async (id: string, approve: boolean) => {
+    setBusy(true); setError(null)
+    try {
+      await api.topup.decide(id, approve)
+      setTopupRequests((prev) => prev.filter((r) => r.id !== id))
+      showToast(approve ? 'Top-up approved' : 'Top-up rejected')
+      void refresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not update the request')
+    } finally { setBusy(false) }
   }
 
   const doSyncNow = async () => {
@@ -651,6 +701,7 @@ export default function HomePage() {
                   {userRole ? (
                     <>
                       <button className="button" style={{ background: 'white', color: 'var(--green)' }} onClick={() => { void refresh(); showToast('Balance updated'); }}><Icon name="clock" />Refresh</button>
+                      <button className="button secondary" onClick={() => setModal('topup')}><Icon name="plus" />Top up</button>
                       <button className="button secondary" onClick={() => { setFreezeUid(myCard?.uid ?? linkedCardUid); setModal('freeze'); }}><Icon name="lock" />Freeze card</button>
                     </>
                   ) : bleStatus !== 'connected' ? (
@@ -665,10 +716,10 @@ export default function HomePage() {
               <section className="reward" aria-label="Summary">
                 <div className="row">
                   <div className="symbol"><Icon name={userRole ? 'shield' : 'spark'} /></div>
-                  <span style={{ fontSize: 14 }}>{userRole ? 'Card security' : 'Points in circulation'}</span>
+                  <span style={{ fontSize: 14 }}>{userRole ? 'Card security' : 'Earnings'}</span>
                 </div>
-                <strong>{userRole ? (myCard?.status === 'blocked' ? 'Frozen' : (linkedCardUid ? 'Active' : 'No card')) : `${fmtPts(totalBalance)} pts`}</strong>
-                <p>{userRole ? (linkedCardUid ? 'Freeze your card instantly if it is lost or stolen.' : 'Link your card to see your balance and manage security.') : `${cards.length} card${cards.length === 1 ? '' : 's'} · ${records.length} transaction${records.length === 1 ? '' : 's'}`}</p>
+                <strong>{userRole ? (myCard?.status === 'blocked' ? 'Frozen' : (linkedCardUid ? 'Active' : 'No card')) : `${fmtPts(vendorSummary?.earned ?? totalBalance)} pts`}</strong>
+                <p>{userRole ? (linkedCardUid ? 'Freeze your card instantly if it is lost or stolen.' : 'Link your card to see your balance and manage security.') : `${cards.length} card${cards.length === 1 ? '' : 's'} · ${vendorSummary?.taps ?? records.length} taps · ${fmtPts(vendorSummary?.credited ?? 0)} pts credited`}</p>
                 <button className="button link" onClick={() => setActiveNav(userRole ? 'cards' : 'activity')} style={{ padding: 0 }}>
                   {userRole ? 'Manage card' : 'View activity'} <Icon name="arrow" />
                 </button>
@@ -701,6 +752,7 @@ export default function HomePage() {
                       <>
                         <button className="tile" onClick={() => setModal('issue')}><Icon name="plus" /><strong>Issue card</strong><small>Admin only</small></button>
                         <button className="tile" onClick={() => setModal('credit')}><Icon name="spark" /><strong>Top up</strong><small>Add points</small></button>
+                        <button className="tile" onClick={() => setModal('topups')}><Icon name="receipt" /><strong>Top-up requests</strong><small>{topupRequests.length} pending</small></button>
                         <button className="tile" onClick={() => setModal('debit')}><Icon name="card" /><strong>Charge</strong><small>Debit a tap</small></button>
                         <button className="tile" onClick={() => { void refresh(); showToast('Synced'); }}><Icon name="clock" /><strong>Sync</strong><small>Refresh data</small></button>
                       </>
@@ -716,6 +768,7 @@ export default function HomePage() {
                     {userRole && (
                       <>
                         <button className="tile" onClick={() => { void refresh(); showToast('Balance updated'); }}><Icon name="clock" /><strong>Refresh balance</strong><small>From server</small></button>
+                        <button className="tile" onClick={() => setModal('topup')}><Icon name="plus" /><strong>Top up</strong><small>Request points</small></button>
                         <button className="tile" onClick={() => setActiveNav('activity')}><Icon name="receipt" /><strong>History</strong><small>Transactions</small></button>
                         <button className="tile" onClick={() => { setFreezeUid(myCard?.uid ?? linkedCardUid); setModal('freeze'); }}><Icon name="lock" /><strong>Freeze card</strong><small>Secure your card</small></button>
                         <button className="tile" onClick={() => setActiveNav('cards')}><Icon name="card" /><strong>My card</strong><small>Link or view</small></button>
@@ -916,6 +969,50 @@ export default function HomePage() {
                 <div className="notice">Freezing blocks the card immediately. You’ll need an admin to issue a replacement.</div>
                 <div className="dialog-actions"><button className="btn btn--secondary" onClick={() => setModal(null)}>Cancel</button><button className="btn btn--danger" disabled={busy} onClick={doFreeze}>{busy ? 'Freezing…' : 'Freeze card'}</button></div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {modal === 'topup' && userRole && (
+        <div className="dialog-overlay" onClick={(e) => e.target === e.currentTarget && setModal(null)}>
+          <div className="dialog" role="dialog" aria-modal="true" style={{ maxWidth: 520 }}>
+            <div className="dialog-head"><div><h2>Top up</h2><p>Request more points for your linked card.</p></div><button className="close-small" onClick={() => setModal(null)} aria-label="Close"><Icon name="close" /></button></div>
+            <div className="dialog-body">
+              <div className="stack" style={{ gap: 12 }}>
+                <div className="row row--between"><span className="muted">Card</span><strong className="mono">{linkedCardUid ? shortUid(linkedCardUid) : 'Not linked'}</strong></div>
+                <label className="field"><span className="label">Points</span><input className="input" value={topupPoints} onChange={(e) => setTopupPoints(e.target.value)} inputMode="numeric" /></label>
+                <div className="notice">Your request goes to an admin for approval.</div>
+                <div className="dialog-actions"><button className="btn btn--secondary" onClick={() => setModal(null)}>Cancel</button><button className="btn btn--primary" disabled={busy} onClick={() => void doTopupRequest()}>{busy ? 'Sending…' : 'Request top-up'}</button></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {modal === 'topups' && admin && (
+        <div className="dialog-overlay" onClick={(e) => e.target === e.currentTarget && setModal(null)}>
+          <div className="dialog" role="dialog" aria-modal="true" style={{ maxWidth: 620 }}>
+            <div className="dialog-head"><div><h2>Top-up requests</h2><p>Approve to credit the card in the ledger.</p></div><button className="close-small" onClick={() => setModal(null)} aria-label="Close"><Icon name="close" /></button></div>
+            <div className="dialog-body">
+              {topupRequests.length === 0 ? (
+                <div className="muted small">No pending requests.</div>
+              ) : (
+                <div className="stack" style={{ gap: 10 }}>
+                  {topupRequests.map((r) => (
+                    <div key={r.id} className="row row--between" style={{ border: '1px solid var(--line)', borderRadius: 12, padding: '10px 12px', gap: 10, flexWrap: 'wrap' }}>
+                      <div>
+                        <strong className="mono">{shortUid(String(r.cardUid ?? ''))}</strong>
+                        <div className="small muted">{fmtPts(Number(r.points ?? 0))} pts · {r.createdAt ? new Date(r.createdAt).toLocaleString() : ''}</div>
+                      </div>
+                      <div className="row" style={{ gap: 8 }}>
+                        <button className="btn btn--primary" disabled={busy} onClick={() => void doDecideTopup(r.id, true)}>Approve</button>
+                        <button className="btn btn--ghost" disabled={busy} onClick={() => void doDecideTopup(r.id, false)}>Reject</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>
