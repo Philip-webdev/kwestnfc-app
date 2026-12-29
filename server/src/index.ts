@@ -10,6 +10,7 @@ import {
   finalizePayment,
   getPayment,
   initializeCharge,
+  koraEmail,
   listPayments,
   markPaymentFailed,
   MIN_TOPUP_POINTS,
@@ -256,7 +257,7 @@ export function createRoutes(): Router {
         amountNgn: payment.amountNgn,
         reference: payment.reference,
         customer: {
-          email: String(me?.email || 'customer@kwestpay.local'),
+          email: koraEmail(me?.email),
           name: String(me?.name || 'KwestPay customer'),
         },
         narration: `KwestPay top-up of ${payment.points} pts`,

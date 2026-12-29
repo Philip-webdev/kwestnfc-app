@@ -66,7 +66,8 @@ export async function initializeCharge(input: {
   })
   const checkoutUrl = body?.data?.checkout_url
   if (!ok || body?.status !== true || !checkoutUrl) {
-    throw new Error(String(body?.message || 'kora_init_failed'))
+    const detail = body?.data ? ` ${JSON.stringify(body.data)}` : ''
+    throw new Error(`${String(body?.message || 'kora_init_failed')}${detail}`)
   }
   return { checkoutUrl: String(checkoutUrl) }
 }
@@ -211,6 +212,16 @@ export async function markPaymentFailed(reference: string): Promise<void> {
     where: { reference, status: 'pending' },
     data: { status: 'failed' },
   })
+}
+
+// Kora validates customer.email strictly and rejects reserved TLDs like the
+// .local addresses we use internally - map those to a plausible domain.
+export function koraEmail(raw: unknown): string {
+  const s = String(raw ?? '').trim()
+  const looksValid = /^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/.test(s)
+  if (looksValid && !/\.(local|test|localhost|invalid|example)$/i.test(s)) return s
+  const local = (s.split('@')[0] || '').replace(/[^A-Za-z0-9._-]/g, '') || 'customer'
+  return `${local}@kwestpay.com`
 }
 
 // Base URL the customer returns to after checkout (?reference=...).
