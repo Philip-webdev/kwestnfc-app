@@ -346,8 +346,9 @@ export function createRoutes(): Router {
       return res.status(403).json({ ok: false, error: 'forbidden' })
     }
     const { uid, points, cardType } = req.body ?? {}
-    if (!uid || !points) return res.status(400).json({ ok: false, error: 'bad_request' })
-    const cards = await store.issue(String(uid), Number(points), String(cardType || 'student') === 'admin' ? 'admin' : 'student')
+    const pts = Number(points)
+    if (!uid || !Number.isFinite(pts) || pts <= 0) return res.status(400).json({ ok: false, error: 'bad_request' })
+    const cards = await store.issue(String(uid), pts, String(cardType || 'student') === 'admin' ? 'admin' : 'student')
     return res.json({ cards })
   })
 
@@ -358,8 +359,9 @@ export function createRoutes(): Router {
     if (!user) return res.status(401).json({ ok: false })
     if (!hasPermission(user.role, 'card:debit')) return res.status(403).json({ ok: false, error: 'forbidden' })
     const { uid, price, item } = req.body ?? {}
-    if (!uid || !price) return res.status(400).json({ ok: false, error: 'bad_request' })
-    const txs = await store.debit(String(uid), Number(price), String(item || 'trip'))
+    const amount = Number(price)
+    if (!uid || !Number.isFinite(amount) || amount <= 0) return res.status(400).json({ ok: false, error: 'bad_request' })
+    const txs = await store.debit(String(uid), amount, String(item || 'trip'))
     return res.json({ txs })
   })
 

@@ -105,16 +105,39 @@ export const store = {
       where: { terminal: input.terminal, uid: input.uid, seq: input.seq },
     })
     if (existing) return null
-    const row = await (prisma as any).tx.create({ data: input })
     // Keep the server-side Card mirror in step with the reader ledger:
     // debits (TRP/FOD/debit) subtract, credits (CRD) add, anything else
-    // just touches. A card enrolled on a reader may not have a server row
-    // yet, so create it on first sight.
+    // just touches. The record insert and the mirror move happen in ONE
+    // transaction: if the mirror write fails, the record rolls back too and
+    // a re-sync can retry it - otherwise dedupe would treat it as handled
+    // and the delta would be lost forever (which is how a mirror once
+    // drifted to -700). The mirror move is a floored absolute write
+    // (GREATEST(0, ...)), so the balance can never go below zero no matter
+    // what order records arrive in.
     const isDebit = SALE_TYPES.includes(input.type) || input.type === 'TRP' || input.type === 'FOD'
     const delta = isDebit ? -input.points : input.type === 'CRD' ? input.points : 0
-    const existingCard = await prisma.card.findFirst({ where: { uid: input.uid } })
-    if (!existingCard) {
-      await prisma.card.create({
+
+    const row = await prisma.$transaction(async (tx) => {
+      const r = await (tx as any).tx.create({ data: input })
+      if (delta !== 0) {
+        const updated = await tx.$executeRaw`
+          UPDATE "Card"
+             SET points = GREATEST(0, points + ${delta}),
+                 balance = GREATEST(0, balance + ${delta}),
+                 "lastSeen" = ${input.ts},
+                 seq = ${input.seq}
+           WHERE uid = ${input.uid}`
+        if (updated > 0) return r
+      } else {
+        const touched = await tx.card.updateMany({
+          where: { uid: input.uid },
+          data: { lastSeen: input.ts, seq: input.seq },
+        })
+        if (touched.count > 0) return r
+      }
+      // First sight of this card on the server: create the row (never below
+      // zero), same as before.
+      await tx.card.create({
         data: {
           uid: input.uid,
           points: Math.max(0, delta),
@@ -125,14 +148,8 @@ export const store = {
           createdAt: input.ts || nowSec(),
         },
       })
-    } else {
-      await prisma.card.updateMany({
-        where: { uid: input.uid },
-        data: delta !== 0
-          ? { points: { increment: delta }, balance: { increment: delta }, lastSeen: input.ts, seq: input.seq }
-          : { lastSeen: input.ts, seq: input.seq },
-      })
-    }
+      return r
+    })
     return {
       id: String(row.id),
       uid: String(row.uid),
