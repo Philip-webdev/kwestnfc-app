@@ -326,6 +326,22 @@ export const api = {
       }),
   },
 
+  // -----------------------------------------------------------------------
+  // Online top-ups (KoraPay checkout)
+  // -----------------------------------------------------------------------
+  payments: {
+    init: (cardUid: string, points: number) =>
+      rawFetch<{ ok: boolean; reference: string; checkoutUrl: string; amountNgn: number; points: number }>(
+        '/api/payments/init',
+        { method: 'POST', body: JSON.stringify({ cardUid, points }) },
+      ),
+    get: (reference: string) =>
+      rawFetch<{ ok: boolean; payment: { reference: string; status: string; points: number; amountNgn: number; cardUid: string } }>(
+        `/api/payments/${encodeURIComponent(reference)}`,
+      ),
+    list: () => rawFetch<{ payments: any[] }>('/api/payments'),
+  },
+
   vendor: {
     summary: () => rawFetch<{ taps: number; earned: number; credited: number }>('/api/vendor/summary'),
   },

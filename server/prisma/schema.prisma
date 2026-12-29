@@ -82,6 +82,23 @@ model CardOp {
   deliveredAt DateTime? @db.Timestamp(3)
 }
 
+// Online top-ups paid through KoraPay. reference is unique and the
+// pending -> success flip is done with a conditional updateMany, so webhook
+// retries / concurrent verifies can never credit a card twice.
+model Payment {
+  id         String    @id @default(uuid()) @db.Uuid
+  reference  String    @unique @db.VarChar(64)
+  userId     String    @db.Uuid
+  cardUid    String    @db.VarChar(32)
+  points     Int
+  amountNgn  Int
+  status     String    @default("pending") @db.VarChar(16) // pending | success | failed
+  channel    String?   @db.VarChar(32)
+  cardOpId   String?   @db.Uuid
+  createdAt  DateTime  @default(now()) @db.Timestamp(3)
+  paidAt     DateTime? @db.Timestamp(3)
+}
+
 model SyncOp {
   id        String   @id @default(uuid()) @db.Uuid
   localId   String   @unique @db.VarChar(64)

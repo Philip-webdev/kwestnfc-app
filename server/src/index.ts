@@ -4,6 +4,18 @@ import { signToken, verifyToken, hasPermission, Role, User } from './rbac'
 import { store } from './store'
 import { readerSync } from './reader'
 import { emitCardOp } from './ops'
+import {
+  appBaseUrl,
+  createPayment,
+  finalizePayment,
+  getPayment,
+  initializeCharge,
+  listPayments,
+  markPaymentFailed,
+  MIN_TOPUP_POINTS,
+  queryCharge,
+  verifySignature,
+} from './payments'
 import { prisma } from './db'
 
 const JWT_SECRET = process.env.KWN_JWT_SECRET || 'kwestnfc-dev-secret-change-me'
@@ -206,6 +218,111 @@ export function createRoutes(): Router {
     }
     await store.decideTopUp(String(id), !!approve, user.uid)
     return res.json({ ok: true, op })
+  })
+
+  // ---- online top-ups (KoraPay) ------------------------------------------
+  const bearer = (req: any): string => {
+    const auth = req.headers.authorization ?? ''
+    return auth.startsWith('Bearer ') ? auth.slice(7) : ''
+  }
+
+  // Creates a pending Payment and returns Kora's hosted checkout URL. The
+  // card is credited only after Kora confirms the charge (webhook or the
+  // app polling /api/payments/:reference), and even then as a CardOp that
+  // the reader applies on the card's next tap.
+  router.post('/api/payments/init', async (req, res) => {
+    const user = verifyToken(bearer(req), JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    if (user.role !== 'user' && user.role !== 'admin') {
+      return res.status(403).json({ ok: false, error: 'forbidden' })
+    }
+    const { cardUid, points } = req.body ?? {}
+    const pts = Math.round(Number(points))
+    if (!cardUid || !Number.isFinite(pts) || pts < MIN_TOPUP_POINTS) {
+      return res.status(400).json({ ok: false, error: pts < MIN_TOPUP_POINTS ? 'below_minimum' : 'bad_request' })
+    }
+    const card = await store.getCard(String(cardUid))
+    if (!card) return res.status(404).json({ ok: false, error: 'card_not_found' })
+    if (user.role === 'user' && card.userUid !== user.uid) {
+      return res.status(403).json({ ok: false, error: 'not_your_card' })
+    }
+    let payment: any = null
+    try {
+      payment = await createPayment({ userId: user.uid, cardUid: String(cardUid), points: pts })
+      const me = await (prisma as any).user.findUnique({ where: { id: user.uid } })
+      const base = appBaseUrl()
+      const backend = (process.env.KWN_BACKEND_PUBLIC_URL || 'https://kwestnfc-backend-z4r6.onrender.com').replace(/\/+$/, '')
+      const { checkoutUrl } = await initializeCharge({
+        amountNgn: payment.amountNgn,
+        reference: payment.reference,
+        customer: {
+          email: String(me?.email || 'customer@kwestpay.local'),
+          name: String(me?.name || 'KwestPay customer'),
+        },
+        narration: `KwestPay top-up of ${payment.points} pts`,
+        redirectUrl: `${base}/?reference=${encodeURIComponent(payment.reference)}`,
+        notificationUrl: `${backend}/api/payments/webhook`,
+        metadata: { carduid: String(cardUid).slice(0, 20), points: String(pts) },
+      })
+      return res.json({
+        ok: true,
+        reference: payment.reference,
+        checkoutUrl,
+        amountNgn: payment.amountNgn,
+        points: payment.points,
+      })
+    } catch (e) {
+      if (payment?.reference) await markPaymentFailed(String(payment.reference)).catch(() => {})
+      // eslint-disable-next-line no-console
+      console.warn('[payments] init failed:', e instanceof Error ? e.message : e)
+      return res.status(502).json({ ok: false, error: 'kora_init_failed' })
+    }
+  })
+
+  // KoraPay webhook: signature-checked, always answered 200. Idempotent -
+  // finalizePayment only credits once.
+  router.post('/api/payments/webhook', async (req, res) => {
+    try {
+      const sig = req.headers['x-korapay-signature']
+      if (!verifySignature(req.body?.data, sig)) {
+        return res.status(200).json({ ok: false, error: 'bad_signature' })
+      }
+      const event = String(req.body?.event ?? '')
+      const reference = String(req.body?.data?.reference ?? '')
+      if (reference && (event === 'charge.success' || event === 'charge.failed')) {
+        await finalizePayment(reference, event === 'charge.success')
+        // eslint-disable-next-line no-console
+        console.log('[payments] webhook', event, reference)
+      }
+    } catch {
+      // never fail the ack; Kora retries on non-200
+    }
+    return res.status(200).json({ ok: true })
+  })
+
+  router.get('/api/payments', async (req, res) => {
+    const user = verifyToken(bearer(req), JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    const payments = await listPayments(user.role === 'admin' ? undefined : user.uid)
+    return res.json({ payments })
+  })
+
+  // Fetch one payment; while pending it asks Kora directly, so the app can
+  // show "payment confirmed" even if the webhook has not arrived yet.
+  router.get('/api/payments/:reference', async (req, res) => {
+    const user = verifyToken(bearer(req), JWT_SECRET)
+    if (!user) return res.status(401).json({ ok: false })
+    let payment = await getPayment(String(req.params.reference))
+    if (!payment) return res.status(404).json({ ok: false, error: 'not_found' })
+    if (user.role === 'user' && payment.userId !== user.uid) {
+      return res.status(403).json({ ok: false, error: 'forbidden' })
+    }
+    if (payment.status === 'pending') {
+      const st = await queryCharge(payment.reference)
+      if (st === 'success') payment = (await finalizePayment(payment.reference, true)) ?? payment
+      else if (st === 'failed') payment = (await finalizePayment(payment.reference, false)) ?? payment
+    }
+    return res.json({ payment })
   })
 
   // ---- earnings summary --------------------------------------------------

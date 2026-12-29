@@ -113,6 +113,8 @@ export default function HomePage() {
   const [bleDebug, setBleDebug] = useState('')
   const [topupPoints, setTopupPoints] = useState('1000')
   const [topupRequests, setTopupRequests] = useState<any[]>([])
+  const [payments, setPayments] = useState<any[]>([])
+  const [paySession, setPaySession] = useState<{ reference: string; checkoutUrl: string; amountNgn: number; points: number } | null>(null)
   const [vendorSummary, setVendorSummary] = useState<{ taps: number; earned: number; credited: number } | null>(null)
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login')
   const [authName, setAuthName] = useState('')
@@ -164,6 +166,7 @@ export default function HomePage() {
       // earnings summary + pending top-up requests (role-scoped by the backend)
       try { setVendorSummary(await api.vendor.summary()) } catch { /* offline */ }
       try { setTopupRequests((await api.topup.list()).requests ?? []) } catch { /* offline */ }
+      try { setPayments((await api.payments.list()).payments ?? []) } catch { /* offline */ }
     } catch { /* local mode */ }
   }, [linkedCardUid])
 
@@ -593,6 +596,62 @@ export default function HomePage() {
     } finally { setBusy(false) }
   }
 
+  // Online top-up: open KoraPay's hosted checkout. The backend confirms the
+  // charge (webhook or our poll) and queues a credit op for the reader; the
+  // points land on the card the next time it is tapped.
+  const doPayOnline = async () => {
+    const uid = (linkedCardUid || myCard?.uid || '').trim()
+    if (!uid) { setError('Link your card first (My card → Link card).'); return }
+    const pts = parseInt(topupPoints, 10) || 0
+    if (pts < 100) { setError('Minimum online top-up is 100 points (₦100).'); return }
+    setBusy(true); setError(null)
+    try {
+      const r = await api.payments.init(uid, pts)
+      setPaySession({ reference: r.reference, checkoutUrl: r.checkoutUrl, amountNgn: r.amountNgn, points: r.points })
+      window.open(r.checkoutUrl, '_blank', 'noopener,noreferrer')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not start the payment')
+    } finally { setBusy(false) }
+  }
+
+  // Ask the backend about one payment; if Kora says success it is finalized
+  // (idempotent) and the credit op is queued for the reader.
+  const checkPayment = async (reference?: string) => {
+    const ref = reference || paySession?.reference
+    if (!ref) return
+    setBusy(true); setError(null)
+    try {
+      const { payment } = await api.payments.get(ref)
+      if (payment?.status === 'success') {
+        setNotice(`Payment confirmed — +${fmtPts(payment.points)} pts queued for ${shortUid(payment.cardUid ?? linkedCardUid)}. Tap the card to apply.`)
+        setPaySession(null)
+        setModal(null)
+        void refresh()
+      } else if (payment?.status === 'failed') {
+        setError('Payment was not completed. Try again when ready.')
+        setPaySession(null)
+      } else {
+        setError('Payment still pending — finish checkout, then check again.')
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not check the payment')
+    } finally { setBusy(false) }
+  }
+
+  // Returning from Kora's checkout: the redirect appends ?reference=...
+  const payReturnHandled = useRef(false)
+  useEffect(() => {
+    if (!user || payReturnHandled.current) return
+    if (typeof window === 'undefined') return
+    const ref = new URLSearchParams(window.location.search).get('reference')
+    if (!ref || !ref.startsWith('KWN')) return
+    payReturnHandled.current = true
+    // clean the URL, then verify
+    window.history.replaceState({}, '', window.location.pathname)
+    void checkPayment(ref)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user])
+
   const doSyncNow = async () => {
     try {
       const left = await syncNow()
@@ -918,6 +977,28 @@ export default function HomePage() {
                 <button className="btn btn--danger" onClick={() => { setFreezeUid(linkedCardUid); setModal('freeze'); }}><Icon name="lock" /> Freeze card</button>
               </div>
             )}
+
+            {userRole && payments.length > 0 && (
+              <div className="card card--flush" style={{ marginTop: 16 }}>
+                <div className="muted small" style={{ padding: '10px 16px', borderBottom: '1px solid var(--line)' }}>Online top-ups</div>
+                <div className="table-wrap">
+                  <table className="table">
+                    <thead><tr><th>Time</th><th>Card</th><th className="right">Points</th><th className="right">Amount</th><th>Status</th></tr></thead>
+                    <tbody>
+                      {payments.map((p) => (
+                        <tr key={p.reference}>
+                          <td className="small muted">{p.createdAt ? new Date(p.createdAt).toLocaleString() : '—'}</td>
+                          <td className="mono">{shortUid(p.cardUid ?? '')}</td>
+                          <td className="right mono">+{fmtPts(p.points ?? 0)}</td>
+                          <td className="right mono">₦{fmtPts(p.amountNgn ?? 0)}</td>
+                          <td><span className={`pill ${p.status === 'success' ? 'pill--ok' : p.status === 'failed' ? 'pill--warn' : ''}`}>{p.status}</span></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </section>
         )}
 
@@ -1042,13 +1123,31 @@ export default function HomePage() {
       {modal === 'topup' && userRole && (
         <div className="dialog-overlay" onClick={(e) => e.target === e.currentTarget && setModal(null)}>
           <div className="dialog" role="dialog" aria-modal="true" style={{ maxWidth: 520 }}>
-            <div className="dialog-head"><div><h2>Top up</h2><p>Request more points for your linked card.</p></div><button className="close-small" onClick={() => setModal(null)} aria-label="Close"><Icon name="close" /></button></div>
+            <div className="dialog-head"><div><h2>Top up</h2><p>Add points to your linked card.</p></div><button className="close-small" onClick={() => setModal(null)} aria-label="Close"><Icon name="close" /></button></div>
             <div className="dialog-body">
               <div className="stack" style={{ gap: 12 }}>
                 <div className="row row--between"><span className="muted">Card</span><strong className="mono">{linkedCardUid ? shortUid(linkedCardUid) : 'Not linked'}</strong></div>
                 <label className="field"><span className="label">Points</span><input className="input" value={topupPoints} onChange={(e) => setTopupPoints(e.target.value)} inputMode="numeric" /></label>
-                <div className="notice">Your request goes to an admin for approval.</div>
-                <div className="dialog-actions"><button className="btn btn--secondary" onClick={() => setModal(null)}>Cancel</button><button className="btn btn--primary" disabled={busy} onClick={() => void doTopupRequest()}>{busy ? 'Sending…' : 'Request top-up'}</button></div>
+                {!paySession ? (
+                  <>
+                    <div className="notice">Pay online with card or bank transfer (KoraPay) — 1 pt = ₦1, minimum 100 pts. The credit reaches your card on its next tap.</div>
+                    <div className="dialog-actions" style={{ flexWrap: 'wrap', gap: 8 }}>
+                      <button className="btn btn--secondary" onClick={() => setModal(null)}>Cancel</button>
+                      <button className="btn btn--ghost" disabled={busy} onClick={() => void doTopupRequest()}>{busy ? '…' : 'Request instead'}</button>
+                      <button className="btn btn--primary" disabled={busy} onClick={() => void doPayOnline()}>{busy ? 'Opening…' : 'Pay online'}</button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="notice">Pay <strong>₦{paySession.amountNgn}</strong> for <strong>{fmtPts(paySession.points)} pts</strong>. Complete the payment in the checkout tab, then confirm here.</div>
+                    <div className="row row--wrap" style={{ gap: 8 }}>
+                      <a className="btn btn--secondary" href={paySession.checkoutUrl} target="_blank" rel="noopener noreferrer">Open checkout</a>
+                      <button className="btn btn--primary" disabled={busy} onClick={() => void checkPayment()}>{busy ? 'Checking…' : 'I’ve paid — check status'}</button>
+                    </div>
+                    <div className="small muted mono">Ref: {paySession.reference}</div>
+                    <div className="dialog-actions"><button className="btn btn--ghost" onClick={() => { setPaySession(null); setModal(null) }}>Close</button></div>
+                  </>
+                )}
               </div>
             </div>
           </div>
