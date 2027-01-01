@@ -984,15 +984,6 @@ input[type="radio"] {
   pointer-events: none;
 }
 
-/* dark overlay on the splash supercard image (legibility) */
-.splash__card::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(180deg, rgba(0, 0, 0, 0.2) 0%, rgba(0, 0, 0, 0.42) 100%);
-  pointer-events: none;
-}
-
 .supercard__top,
 .supercard__body,
 .supercard__actions,
@@ -1636,10 +1627,7 @@ input[type="radio"] {
   z-index: 300;
   display: grid;
   place-items: center;
-  background-color: var(--forest);
-  background-image: url("/kwestpay-pattern.png");
-  background-repeat: repeat;
-  background-size: 140px 124px;
+  background-color: rgb(13, 28, 23);
   transition: opacity 0.55s ease, visibility 0.55s ease;
 }
 
@@ -1649,14 +1637,14 @@ input[type="radio"] {
   pointer-events: none;
 }
 
-/* Phase 1: solid Forest green with the K logo, lifted away for phase 2. */
+/* Phase 1: light green screen with the K logo, lifted away for phase 2. */
 .splash__logoScreen {
   position: absolute;
   inset: 0;
   z-index: 2;
   display: grid;
   place-items: center;
-  background: var(--forest);
+  background: rgb(162, 229, 114);
   transition: opacity 0.5s ease, visibility 0.5s ease;
 }
 
@@ -1677,12 +1665,13 @@ input[type="radio"] {
   display: block;
   width: 84px;
   height: auto;
+  filter: brightness(0);
   animation: logoChipIn 0.6s cubic-bezier(0.22, 0.9, 0.3, 1) both;
 }
 
 .splash__copy {
   margin: 0;
-  color: var(--white);
+  color: #000000;
   font-size: 13px;
   font-weight: 400;
   letter-spacing: 0.02em;
