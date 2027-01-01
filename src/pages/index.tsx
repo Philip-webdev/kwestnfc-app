@@ -134,9 +134,9 @@ export default function HomePage() {
 
   /* Splash: phase 1 = solid green + logo, phase 2 = supercard screen, then fade out. */
   useEffect(() => {
-    const t1 = setTimeout(() => setSplash('card'), 1300)
-    const t2 = setTimeout(() => setSplash('out'), 3200)
-    const t3 = setTimeout(() => setSplash('done'), 3750)
+    const t1 = setTimeout(() => setSplash('card'), 2200)
+    const t2 = setTimeout(() => setSplash('out'), 5200)
+    const t3 = setTimeout(() => setSplash('done'), 5750)
     return () => { clearTimeout(t1); clearTimeout(t2); clearTimeout(t3) }
   }, [])
 
