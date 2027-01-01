@@ -121,7 +121,7 @@ export default function HomePage() {
   const [authEmail, setAuthEmail] = useState('')
   const [authPassword, setAuthPassword] = useState('')
   const [authRole, setAuthRole] = useState<'user' | 'vendor'>('user')
-  const [splash, setSplash] = useState<'in' | 'out' | 'done'>('in')
+  const [splash, setSplash] = useState<'logo' | 'card' | 'out' | 'done'>('logo')
 
   const lastTapN = useRef(0)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -132,11 +132,12 @@ export default function HomePage() {
   }, [])
   useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current) }, [])
 
-  /* Splash: hold the KwestPay supercard branding, then fade out. */
+  /* Splash: phase 1 = solid green + logo, phase 2 = supercard screen, then fade out. */
   useEffect(() => {
-    const t1 = setTimeout(() => setSplash('out'), 1700)
-    const t2 = setTimeout(() => setSplash('done'), 2300)
-    return () => { clearTimeout(t1); clearTimeout(t2) }
+    const t1 = setTimeout(() => setSplash('card'), 1300)
+    const t2 = setTimeout(() => setSplash('out'), 3200)
+    const t3 = setTimeout(() => setSplash('done'), 3750)
+    return () => { clearTimeout(t1); clearTimeout(t2); clearTimeout(t3) }
   }, [])
 
   const refresh = useCallback(async () => {
@@ -179,7 +180,18 @@ export default function HomePage() {
   }, [linkedCardUid])
 
   useEffect(() => {
-    const u = currentUser()
+    // Restore the session written by applySession (key mismatch with the
+    // legacy lib/auth key used to log users out on every reload).
+    let u: SessionUser | null = null
+    try {
+      const raw = localStorage.getItem('kwestpay_session')
+      if (raw) {
+        const parsed = JSON.parse(raw) as SessionUser
+        if (parsed?.uid && parsed?.role) u = parsed
+        else localStorage.removeItem('kwestpay_session')
+      }
+    } catch {}
+    if (!u) u = currentUser()
     setUser(u)
     if (u) {
       try { setLinkedCardUid(localStorage.getItem(`kwn_card_${u.uid}`) || '') } catch {}
@@ -401,6 +413,7 @@ export default function HomePage() {
   const onLogout = async () => {
     try { await api.logout() } catch {}
     try { localStorage.removeItem('kwn_api_token') } catch {}
+    try { localStorage.removeItem('kwestpay_session') } catch {}
     authLogout()
     setUser(null)
     setActiveNav('home')
@@ -709,20 +722,21 @@ export default function HomePage() {
   /* Splash: full-screen KwestPay supercard branding, shown while the app
      boots, then faded out. Rendered in front of every route below. */
   const splashEl = splash !== 'done' ? (
-    <div className={`splash${splash === 'out' ? ' splash--out' : ''}`} aria-hidden="true">
+    <div className={`splash${splash !== 'logo' ? ' splash--card' : ''}${splash === 'out' ? ' splash--out' : ''}`} aria-hidden="true">
+      <div className="splash__logoScreen">
+        <div className="splash__brand">
+          <span className="splash__logoChip">
+            <img className="splash__k" src="/kwestpay-k.png" alt="" />
+            <span className="splash__wordmark"><strong>KwestPay</strong> Reader</span>
+          </span>
+          <p className="splash__copy">Accept payments via bluetooth</p>
+        </div>
+      </div>
       <div className="splash__inner">
         <div className="splash__card">
-          <img className="splash__logo" src="/kwestpay-logo.png" alt="" />
-          <div className="splash__nfc">
-            <span className="splash__ring" />
-            <span className="splash__ring splash__ring--2" />
-            <span className="splash__ring splash__ring--3" />
-            <Icon name="nfc" />
-          </div>
-          <div className="splash__dots">•••• •••• ••86</div>
-          <div className="splash__band" />
+          <img className="splash__img" src="/kwestpay-supercard.jpg" alt="KwestPay Supercard — Tap. Ride. Pay." />
         </div>
-        <p className="splash__tag">Simpler. Pay with ease.</p>
+        <p className="splash__tag">Move your payments offline</p>
         <div className="splash__bar"><span /></div>
       </div>
     </div>
