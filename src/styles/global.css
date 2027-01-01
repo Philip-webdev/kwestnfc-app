@@ -970,17 +970,26 @@ input[type="radio"] {
   min-height: 300px;
 }
 
-/* soft forest vignette so the pattern never fights the balance */
+/* dark scrim so the pattern never fights the balance (legibility) */
 .supercard::after {
   content: "";
   position: absolute;
   inset: 0;
   background: linear-gradient(
     160deg,
-    rgba(2, 93, 46, 0.55) 0%,
-    rgba(2, 93, 46, 0.12) 45%,
-    rgba(1, 61, 31, 0.45) 100%
+    rgba(1, 32, 16, 0.68) 0%,
+    rgba(1, 32, 16, 0.3) 45%,
+    rgba(0, 22, 11, 0.62) 100%
   );
+  pointer-events: none;
+}
+
+/* dark overlay on the splash supercard image (legibility) */
+.splash__card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.2) 0%, rgba(0, 0, 0, 0.42) 100%);
   pointer-events: none;
 }
 
@@ -1755,7 +1764,7 @@ input[type="radio"] {
   width: 170px;
   height: 3px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.25);
   overflow: hidden;
 }
 
@@ -1763,7 +1772,7 @@ input[type="radio"] {
   display: block;
   height: 100%;
   border-radius: 999px;
-  background: var(--green);
+  background: var(--white);
   transform-origin: left;
   transform: scaleX(0);
 }
