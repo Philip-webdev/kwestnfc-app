@@ -121,6 +121,7 @@ export default function HomePage() {
   const [authEmail, setAuthEmail] = useState('')
   const [authPassword, setAuthPassword] = useState('')
   const [authRole, setAuthRole] = useState<'user' | 'vendor'>('user')
+  const [splash, setSplash] = useState<'in' | 'out' | 'done'>('in')
 
   const lastTapN = useRef(0)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -130,6 +131,13 @@ export default function HomePage() {
     toastTimer.current = setTimeout(() => setToast(''), 2600)
   }, [])
   useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current) }, [])
+
+  /* Splash: hold the KwestPay supercard branding, then fade out. */
+  useEffect(() => {
+    const t1 = setTimeout(() => setSplash('out'), 1700)
+    const t2 = setTimeout(() => setSplash('done'), 2300)
+    return () => { clearTimeout(t1); clearTimeout(t2) }
+  }, [])
 
   const refresh = useCallback(async () => {
     try {
@@ -698,16 +706,39 @@ export default function HomePage() {
     try { await ble.sendCommand({ op: 'esc_clear' }); showToast('Alert cleared') } catch (e) { setError(e instanceof Error ? e.message : 'Could not clear alert') }
   }
 
+  /* Splash: full-screen KwestPay supercard branding, shown while the app
+     boots, then faded out. Rendered in front of every route below. */
+  const splashEl = splash !== 'done' ? (
+    <div className={`splash${splash === 'out' ? ' splash--out' : ''}`} aria-hidden="true">
+      <div className="splash__inner">
+        <div className="splash__card">
+          <img className="splash__logo" src="/kwestpay-logo.png" alt="" />
+          <div className="splash__nfc">
+            <span className="splash__ring" />
+            <span className="splash__ring splash__ring--2" />
+            <span className="splash__ring splash__ring--3" />
+            <Icon name="nfc" />
+          </div>
+          <div className="splash__dots">•••• •••• ••86</div>
+          <div className="splash__band" />
+        </div>
+        <p className="splash__tag">Simpler. Pay with ease.</p>
+        <div className="splash__bar"><span /></div>
+      </div>
+    </div>
+  ) : null
+
   if (!ready) {
-    return <div className="page" style={{ display: 'grid', placeItems: 'center', minHeight: '100vh' }}><div className="muted">Loading…</div></div>
+    return <div className="page" style={{ display: 'grid', placeItems: 'center', minHeight: '100vh' }}>{splashEl}<div className="muted">Loading…</div></div>
   }
 
   if (!user) {
     return (
       <div className="auth">
+        {splashEl}
         <div className="auth__card">
           <div className="auth__head">
-            <div className="brand" style={{ justifyContent: 'center' }}><Icon name="brand" />KwestPay</div>
+            <div className="brand" style={{ justifyContent: 'center' }}><img src="/kwestpay-logo-dark.png" alt="KwestPay" /></div>
             <div className="auth__title">Welcome</div>
             <div className="auth__sub">Sign in to continue.</div>
           </div>
@@ -765,8 +796,9 @@ export default function HomePage() {
 
   return (
     <div className="page">
+      {splashEl}
       <aside className="sidebar">
-        <div className="brand"><Icon name="brand" />KwestPay</div>
+        <div className="brand"><img src="/kwestpay-logo.png" alt="KwestPay" /></div>
         <nav className="nav" aria-label="Main navigation">
           {navItems.map((item) => (
             <button key={item.id} className={`nav-item${activeNav === item.id ? ' active' : ''}`} onClick={() => setActiveNav(item.id)}>
@@ -782,7 +814,7 @@ export default function HomePage() {
 
       <main className="main">
         <div className="mobile-brand row row--between">
-          <div className="brand"><Icon name="brand" />KwestPay</div>
+          <div className="brand"><img src="/kwestpay-logo-dark.png" alt="KwestPay" /></div>
           <div className="row">
             {!isOnline && <span className="pill pill--warn">Offline</span>}
             <span className="pill pill--role">{roleLabel}</span>
@@ -806,34 +838,40 @@ export default function HomePage() {
         {error && <div className="alert alert--err" style={{ marginBottom: 16 }}><div><strong>Error:</strong> {error}</div></div>}
         {notice && !error && <div className="alert alert--ok" style={{ marginBottom: 16 }}><div>{notice}</div></div>}
 
+        <div className="view" key={activeNav}>
         {activeNav === 'home' && (
           <>
             <div className="summary">
-              <section className="wallet" aria-label="Balance">
-                <div className="row row--between">
-                  <span style={{ fontSize: 14 }}>{userRole ? 'Available balance' : 'Reader'}</span>
-                  <button className="icon-btn" aria-label={balanceHidden ? 'Show balance' : 'Hide balance'} onClick={() => setBalanceHidden((v) => !v)}><Icon name="eye" /></button>
+              <section className="supercard" aria-label="Balance">
+                <div className="supercard__top">
+                  <img className="supercard__logo" src="/kwestpay-logo.png" alt="KwestPay" />
+                  <span className="supercard__nfc" aria-hidden="true"><Icon name="nfc" /></span>
                 </div>
-                <div>
-                  <div className="balance">{balanceHidden ? '••••••' : userRole ? `${fmtPts(myCard?.points ?? 0)} pts` : (bleStatus === 'connected' ? 'Connected' : bleStatus === 'connecting' ? 'Connecting…' : 'Not connected')}</div>
-                  <div style={{ marginTop: 8, fontSize: 13, opacity: 0.9 }}>
+                <div className="supercard__body">
+                  <div className="row row--between">
+                    <span className="supercard__label">{userRole ? 'Available balance' : 'Reader'}</span>
+                    <button className="supercard__eye" aria-label={balanceHidden ? 'Show balance' : 'Hide balance'} onClick={() => setBalanceHidden((v) => !v)}><Icon name="eye" /></button>
+                  </div>
+                  <div className="supercard__balance">{balanceHidden ? '••••••' : userRole ? `${fmtPts(myCard?.points ?? 0)} pts` : (bleStatus === 'connected' ? 'Connected' : bleStatus === 'connecting' ? 'Connecting…' : 'Not connected')}</div>
+                  <div className="supercard__meta">
                     {userRole ? (linkedCardUid ? `Card ${shortUid(linkedCardUid)} · ${myCard?.status ?? 'active'}` : 'No card linked yet') : `${reader?.terminal ?? 'kwestnfc-READER'} · ${reader?.online ? 'online' : 'local'}`}
                   </div>
                 </div>
-                <div className="row">
+                <div className="supercard__actions">
                   {userRole ? (
                     <>
-                      <button className="button" style={{ background: 'white', color: 'var(--green)' }} onClick={() => { void refresh(); showToast('Balance updated'); }}><Icon name="clock" />Refresh</button>
-                      <button className="button secondary" onClick={() => setModal('topup')}><Icon name="plus" />Top up</button>
-                      <button className="button secondary" onClick={() => { setFreezeUid(myCard?.uid ?? linkedCardUid); setModal('freeze'); }}><Icon name="lock" />Freeze card</button>
+                      <button className="scard-btn scard-btn--green" onClick={() => { void refresh(); showToast('Balance updated'); }}><Icon name="clock" />Refresh</button>
+                      <button className="scard-btn scard-btn--glass" onClick={() => setModal('topup')}><Icon name="plus" />Top up</button>
+                      <button className="scard-btn scard-btn--glass" onClick={() => { setFreezeUid(myCard?.uid ?? linkedCardUid); setModal('freeze'); }}><Icon name="lock" />Freeze card</button>
                     </>
                   ) : bleStatus !== 'connected' ? (
-                    <button className="button" style={{ background: 'white', color: 'var(--green)' }} onClick={connectBle}><Icon name="nfc" />Connect reader</button>
+                    <button className="scard-btn scard-btn--green" onClick={connectBle}><Icon name="nfc" />Connect reader</button>
                   ) : (
-                    <button className="button secondary" onClick={disconnectBle}><Icon name="nfc" />Disconnect</button>
+                    <button className="scard-btn scard-btn--glass" onClick={disconnectBle}><Icon name="nfc" />Disconnect</button>
                   )}
-                  {!userRole && <button className="button secondary" onClick={() => setModal('reader')}><Icon name="shield" />Status</button>}
+                  {!userRole && <button className="scard-btn scard-btn--glass" onClick={() => setModal('reader')}><Icon name="shield" />Status</button>}
                 </div>
+                <div className="supercard__band" aria-hidden="true" />
               </section>
 
               <section className="reward" aria-label="Summary">
@@ -1047,12 +1085,14 @@ export default function HomePage() {
             </div>
           </section>
         )}
+        </div>
       </main>
 
       <nav className="bottomnav" aria-label="Mobile navigation">
+        <span className="bottomnav__ind" aria-hidden="true" style={{ transform: `translateX(${Math.max(0, navItems.findIndex((n) => n.id === activeNav)) * 100}%)` }} />
         {navItems.map((item) => (
           <button key={item.id} className={activeNav === item.id ? 'active' : ''} onClick={() => setActiveNav(item.id)}>
-            <Icon name={item.icon} />{item.label}
+            <span className="bottomnav__icon"><Icon name={item.icon} /></span>{item.label}
           </button>
         ))}
       </nav>
