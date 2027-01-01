@@ -725,10 +725,7 @@ export default function HomePage() {
     <div className={`splash${splash !== 'logo' ? ' splash--card' : ''}${splash === 'out' ? ' splash--out' : ''}`} aria-hidden="true">
       <div className="splash__logoScreen">
         <div className="splash__brand">
-          <span className="splash__logoChip">
-            <img className="splash__k" src="/kwestpay-k.png" alt="" />
-            <span className="splash__wordmark"><strong>KwestPay</strong> Reader</span>
-          </span>
+          <img className="splash__k" src="/kwestpay-k.png" alt="KwestPay" />
           <p className="splash__copy">Accept payments via bluetooth</p>
         </div>
       </div>

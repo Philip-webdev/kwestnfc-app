@@ -1640,14 +1640,14 @@ input[type="radio"] {
   pointer-events: none;
 }
 
-/* Phase 1: solid KwestPay green with the logo, lifted away for phase 2. */
+/* Phase 1: solid Forest green with the K logo, lifted away for phase 2. */
 .splash__logoScreen {
   position: absolute;
   inset: 0;
   z-index: 2;
   display: grid;
   place-items: center;
-  background: var(--green);
+  background: var(--forest);
   transition: opacity 0.5s ease, visibility 0.5s ease;
 }
 
@@ -1661,36 +1661,14 @@ input[type="radio"] {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 18px;
-}
-
-.splash__logoChip {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-  padding: 16px 26px;
-  background: var(--white);
-  border-radius: 16px;
-  box-shadow: 0 18px 45px rgba(1, 61, 31, 0.28);
-  animation: logoChipIn 0.55s cubic-bezier(0.22, 0.9, 0.3, 1) both;
+  gap: 22px;
 }
 
 .splash__k {
   display: block;
-  height: 36px;
-  width: auto;
-}
-
-.splash__wordmark {
-  font-size: 23px;
-  font-weight: 400;
-  letter-spacing: -0.01em;
-  color: var(--forest);
-  white-space: nowrap;
-}
-
-.splash__wordmark strong {
-  font-weight: 750;
+  width: 84px;
+  height: auto;
+  animation: logoChipIn 0.6s cubic-bezier(0.22, 0.9, 0.3, 1) both;
 }
 
 .splash__copy {
