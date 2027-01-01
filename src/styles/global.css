@@ -1673,10 +1673,10 @@ input[type="radio"] {
 
 .splash__copy {
   margin: 0;
-  color: rgba(255, 255, 255, 0.94);
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
+  color: var(--white);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0.02em;
   animation: copyIn 0.5s ease 0.4s both;
 }
 
